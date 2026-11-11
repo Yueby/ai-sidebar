@@ -12,6 +12,8 @@
  * 宽度折行)不反映在这里;行内连续空格原样保留(不折叠,避免把真实差异判成匹配)。
  */
 
+import { parentAcrossShadow } from './pageVisibility';
+
 /** 块级标签(语义标签集合,不含站点类名):用于判定逻辑行边界 */
 const BLOCK_TAGS = new Set([
   'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIELDSET',
@@ -29,14 +31,6 @@ function getStyle(el: Element): CSSStyleDeclaration | null {
   } catch {
     return null;
   }
-}
-
-/** 跨 shadow 边界取父元素(shadow root 的直接子节点 parentElement 为 null) */
-function parentAcrossShadow(node: Element): Element | null {
-  if (node.parentElement) return node.parentElement;
-  const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
-  const host = root && (root as ShadowRoot).host;
-  return host ?? null;
 }
 
 /**
