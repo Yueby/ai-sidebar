@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>语义抽取根选择测试台（推广 aside / 多 article / emoji / 伪按钮）</title>
+  <style>
+    body { font-family: system-ui; margin: 0; color: #0f172a; }
+    header { background: #0f172a; color: #fff; padding: 10px 16px; }
+    header h1 { margin: 0; font-size: 14px; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 16px; }
+    aside.promo { border: 2px dashed #f59e0b; background: #fffbeb; border-radius: 10px; padding: 14px; margin: 12px 0; }
+    article { border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; margin: 12px 0; }
+    .tweet-text { line-height: 1.8; }
+    .tweet-text img.emoji { width: 1.1em; height: 1.1em; vertical-align: -0.15em; }
+    #hidden-detail { display: none; }
+    .pseudo { cursor: pointer; color: #2563eb; font-weight: 600; }
+    .not-pseudo { color: #64748b; }
+    .marker { font-family: ui-monospace, monospace; background: #f1f5f9; border-radius: 4px; padding: 0 4px; }
+  </style>
+</head>
+<body>
+  <header><h1>语义抽取根选择测试台</h1></header>
+
+  <!-- 单个 <main>:内部先放推广 aside,再放真正的正文 article。
+       用于复现"语义提取选错推广"——多根旁路修不了单 main 内选错的情况;
+       逃生舱是 read_page root=<选择器> 把抽取限定到 article。 -->
+  <main>
+    <aside class="promo">
+      <h2>推广 · 订阅会员</h2>
+      <p><span class="marker">PROMO-ASIDE</span> 这是推广区块,不应盖过正文;它没有 role=main,但 Readability 可能把它当主内容。</p>
+    </aside>
+    <article id="article-one">
+      <h2>正文一</h2>
+      <p><span class="marker">ARTICLE-ONE-BODY</span> 这是第一篇正文,应该被抽取到。emoji 与链接不应丢失:</p>
+      <p class="tweet-text">今日心情 <img class="emoji" src="./emoji-1.png" alt="😀" /> 与 <img class="emoji" src="./emoji-2.png" alt="🎉" /> 一起<br />换行后的第二行,链接见 <a href="./child.html">子页</a> 与 <a href="https://example.com/status/1">status 链接</a>。</p>
+      <p>伪链接(无 href 的 role=link 外壳):<span role="link" class="not-pseudo">引用卡外壳</span> —— 不得被编造 URL。</p>
+    </article>
+  </main>
+
+  <!-- 多 article:验证多根拼接与 offset 续读都能读到每篇 -->
+  <article id="article-two">
+    <h2>正文二</h2>
+    <p><span class="marker">ARTICLE-TWO-BODY</span> 第二篇正文。多个顶层 article 时,text 模式应全部读到。</p>
+  </article>
+  <article id="article-three">
+    <h2>正文三</h2>
+    <p><span class="marker">ARTICLE-THREE-BODY</span> 第三篇正文。长页续读(offset)必须能覆盖到它。</p>
+  </article>
+
+  <!-- 纯文字伪按钮:无 role/href/tabindex,只有 cursor:pointer 的文字叶子 -->
+  <div class="wrap">
+    <p>推文操作区(纯文字伪按钮):<span id="show-original" class="pseudo">显示原文</span> · <span class="not-pseudo">普通说明文字(不可点)</span></p>
+    <p id="pseudo-log" class="marker">PSEUDO-CLICK-COUNT=0</p>
+
+    <!-- DIV 直接嵌套 IMG/A/BR:read_element mode="text" 必须按相邻次序保留 emoji/链接/换行 -->
+    <div id="inline-mixed">Hello <img alt="😀" src="./emoji-1.png"><a href="./child.html">go</a><br>next</div>
+
+    <!-- 隐藏裸文本根:mode="text" 必须返回空,不得泄漏 -->
+    <div id="hidden-root" hidden>HIDDEN-ROOT-SECRET</div>
+  </div>
+
+  <!-- 隐藏详情:不得进入任何抽取结果 -->
+  <main id="hidden-detail">
+    <h2>隐藏详情</h2>
+    <p><span class="marker">HIDDEN-DETAIL-SECRET</span> display:none,不得被抽取。</p>
+  </main>
+
+  <script>
+    let n = 0;
+    document.getElementById('show-original').addEventListener('click', () => {
+      n += 1;
+      document.getElementById('pseudo-log').textContent = 'PSEUDO-CLICK-COUNT=' + n;
+    });
+  </script>
+</body>
+</html>

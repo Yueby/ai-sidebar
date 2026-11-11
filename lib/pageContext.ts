@@ -30,6 +30,10 @@ export interface ExtractedPage extends PageContext {
   totalLength?: number;
   /** 窗口在全文中的真实起点(尾窗不为 0) */
   windowStart?: number;
+  /** 窗口在全文中的真实结束位置(不含展示用截断标记):续读 offset 必须用它 */
+  windowEnd?: number;
+  /** 显式 root 未命中/非法:content 侧拒绝提取时的可行动错误(绝不静默退回整页) */
+  error?: string;
 }
 
 /** 被引用的标签页(实时元信息,不含正文) */
@@ -270,6 +274,7 @@ export async function extractFromTab(
   waitStableMs = 0,
   waitText?: string,
   offset = 0,
+  root?: string,
 ): Promise<ExtractedPage | null> {
   let url: string;
   try {
@@ -287,6 +292,7 @@ export async function extractFromTab(
       waitStableMs,
       waitText,
       offset,
+      root,
     })) as Partial<ExtractedPage> | undefined;
     return res;
   };
@@ -297,6 +303,10 @@ export async function extractFromTab(
       if (!injected) return null;
       res = await request().catch(() => undefined);
     }
+    // 显式 root 未命中/非法:如实上报错误,不静默退回整页
+    if (res && typeof (res as { error?: unknown }).error === 'string') {
+      return { title: res.title ?? '', url: res.url ?? url, text: '', error: (res as { error: string }).error };
+    }
     if (!res || (!res.title && !res.text)) return null;
     return {
       title: res.title ?? '',
@@ -306,6 +316,7 @@ export async function extractFromTab(
       fingerprint: typeof res.fingerprint === 'string' ? res.fingerprint : undefined,
       totalLength: typeof res.totalLength === 'number' ? res.totalLength : undefined,
       windowStart: typeof res.windowStart === 'number' ? res.windowStart : undefined,
+      windowEnd: typeof res.windowEnd === 'number' ? res.windowEnd : undefined,
     };
   } catch {
     // 该页没有 content script(如刚加载的 chrome:// 页)或提取失败
@@ -470,6 +481,10 @@ export interface ResolvedElement {
   html: string;
   /** content 侧已因超长截断 */
   truncated: boolean;
+  /** 可见内容渲染(mode='text';复用 content 侧 inline/block 助手,保留 emoji alt/链接/换行) */
+  text: string;
+  /** text 已因超长截断 */
+  textTruncated: boolean;
   preview: string;
   /** 元素为 IMG 或包含 IMG(前 3 张)时的图片列表;read_element 交给 vision 模型 */
   images: ElementImage[];
@@ -479,21 +494,50 @@ export interface ResolvedElement {
   fingerprint?: string;
 }
 
-/** 按 selector 实时读取指定标签页中的元素;元素不存在或失败返回 null */
+/** read_element all:true 的单条结果 */
+export interface ResolvedElementItem {
+  /** 在全部匹配项中的 0 起下标(跨分页稳定) */
+  index: number;
+  tagName: string;
+  text: string;
+  truncated: boolean;
+  /** 项内真实链接(只含真实 href) */
+  links: { text: string; href: string }[];
+  /** 因 links 预算被省略的链接数 */
+  omittedLinks?: number;
+}
+
+/** read_element all:true 应答 */
+export interface ResolvedElementList {
+  mode: 'html' | 'text';
+  items: ResolvedElementItem[];
+  /** 全部匹配(可见)项数 */
+  total: number;
+  itemOffset: number;
+  /** 下一页起点;无更多为 null */
+  nextOffset: number | null;
+  /** 总预算耗尽提前结束 */
+  budgetTruncated: boolean;
+}
+
+/** 按 selector 实时读取指定标签页中的元素;元素不存在/失败返回 null,明确错误返回 { error } */
 export async function resolveElement(
   tabId: number,
   target: { selector?: string; locator?: { role: string; name: string; ordinal?: number } },
-): Promise<ResolvedElement | null> {
+): Promise<ResolvedElement | { error: string } | null> {
   // 首次直连;无 content script(如刚授权网页访问后已打开的旧标签页)则补注入后重试一次
   const request = async (): Promise<{
     found?: boolean;
     tagName?: string;
     html?: string;
     truncated?: boolean;
+    text?: string;
+    textTruncated?: boolean;
     preview?: string;
     images?: unknown;
     dpr?: unknown;
     fingerprint?: unknown;
+    error?: unknown;
   } | undefined> => {
     const res = (await browser.tabs.sendMessage(tabId, {
       type: PICK_ELEMENT_MESSAGE,
@@ -506,10 +550,13 @@ export async function resolveElement(
           tagName?: string;
           html?: string;
           truncated?: boolean;
+          text?: string;
+          textTruncated?: boolean;
           preview?: string;
           images?: unknown;
           dpr?: unknown;
           fingerprint?: unknown;
+          error?: unknown;
         }
       | undefined;
     return res;
@@ -521,6 +568,7 @@ export async function resolveElement(
       if (!injected) return null;
       res = await request().catch(() => undefined);
     }
+    if (typeof res?.error === 'string') return { error: res.error };
     if (!res?.found || typeof res.html !== 'string') return null;
     const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
     const images: ElementImage[] = Array.isArray(res.images)
@@ -542,6 +590,8 @@ export async function resolveElement(
       tagName: res.tagName ?? '',
       html: res.html,
       truncated: res.truncated === true,
+      text: typeof res.text === 'string' ? res.text : '',
+      textTruncated: res.textTruncated === true,
       preview: res.preview ?? '',
       images,
       dpr: typeof res.dpr === 'number' && res.dpr > 0 ? res.dpr : 1,
@@ -549,6 +599,64 @@ export async function resolveElement(
     };
   } catch {
     // 该页没有 content script(如导航中/chrome:// 页)或读取失败
+    return null;
+  }
+}
+
+/** read_element all:true:多元素分页读取;不可达/失败返回 null,非法 selector 返回 { error } */
+export async function resolveElements(
+  tabId: number,
+  params: { selector: string; mode: 'html' | 'text'; limit: number; itemOffset: number },
+): Promise<ResolvedElementList | { error: string } | null> {
+  const request = async (): Promise<Record<string, unknown> | undefined> => {
+    const res = (await browser.tabs.sendMessage(tabId, {
+      type: PICK_ELEMENT_MESSAGE,
+      action: 'resolveAll',
+      ...params,
+    })) as Record<string, unknown> | undefined;
+    return res;
+  };
+  try {
+    let res = await request().catch(() => undefined);
+    if (!res) {
+      const injected = await ensureContentScript(tabId);
+      if (!injected) return null;
+      res = await request().catch(() => undefined);
+    }
+    if (!res) return null;
+    if (typeof res.error === 'string') return { error: res.error };
+    if (res.found !== true || !Array.isArray(res.items)) return null;
+    const items: ResolvedElementItem[] = res.items.flatMap((raw): ResolvedElementItem[] => {
+      if (!raw || typeof raw !== 'object') return [];
+      const x = raw as Record<string, unknown>;
+      if (typeof x.text !== 'string' || typeof x.tagName !== 'string') return [];
+      const links = Array.isArray(x.links)
+        ? x.links.flatMap((l): { text: string; href: string }[] => {
+            if (!l || typeof l !== 'object') return [];
+            const y = l as Record<string, unknown>;
+            if (typeof y.href !== 'string') return [];
+            return [{ text: typeof y.text === 'string' ? y.text : y.href, href: y.href }];
+          })
+        : [];
+      return [{
+        index: typeof x.index === 'number' && x.index >= 0 ? Math.floor(x.index) : 0,
+        tagName: x.tagName,
+        text: x.text,
+        truncated: x.truncated === true,
+        links,
+        omittedLinks:
+          typeof x.omittedLinks === 'number' && x.omittedLinks > 0 ? Math.floor(x.omittedLinks) : undefined,
+      }];
+    });
+    return {
+      mode: res.mode === 'text' ? 'text' : 'html',
+      items,
+      total: typeof res.total === 'number' && res.total >= 0 ? Math.floor(res.total) : items.length,
+      itemOffset: typeof res.itemOffset === 'number' && res.itemOffset >= 0 ? Math.floor(res.itemOffset) : 0,
+      nextOffset: typeof res.nextOffset === 'number' ? Math.floor(res.nextOffset) : null,
+      budgetTruncated: res.budgetTruncated === true,
+    };
+  } catch {
     return null;
   }
 }
@@ -638,6 +746,12 @@ export async function searchElementsInTab(
       disabled: x.disabled === true,
       visible: x.visible !== false,
       inputType: typeof x.inputType === 'string' && x.inputType ? x.inputType : undefined,
+      // 字段验证后透传:renderer 已能渲染去向/当前值/勾选态/定位线索,桥接层丢掉它们等于
+      // “清单里的链接去向、输入框当前值、复选框状态、卡片 hint”在真实工具面不可达
+      href: typeof x.href === 'string' && x.href ? x.href : undefined,
+      value: typeof x.value === 'string' ? x.value : undefined,
+      checked: typeof x.checked === 'boolean' ? x.checked : undefined,
+      hint: typeof x.hint === 'string' && x.hint ? x.hint : undefined,
     }];
   });
   return {
@@ -647,6 +761,10 @@ export async function searchElementsInTab(
     truncated: res.truncated === true,
     durationMs: typeof res.durationMs === 'number' && res.durationMs >= 0 ? res.durationMs : 0,
     elements,
+    // 跨源 iframe 说明同样是行动线索(内容在那边的 frame 里),不得在桥接层丢失
+    frames: Array.isArray(res.frames)
+      ? res.frames.filter((f): f is string => typeof f === 'string' && f.length > 0)
+      : undefined,
   };
 }
 
@@ -701,6 +819,8 @@ export type PageActionResult =
       reason:
         | 'not_found'
         | 'ambiguous'
+        /** 序号越界(角色+名称存在,但没有该序号):与 ambiguous 分开,避免"多义(1 match)"的误导 */
+        | 'out_of_range'
         | 'option_not_found'
         | 'unsupported_element'
         | 'invalid_value'
@@ -735,6 +855,8 @@ export async function performPageAction(
     amount?: number;
     submit?: 'enter';
   } = {},
+  /** 停止信号:已中止时**不派发任何动作**;已派发的动作绝不重发(调用方/本函数共同遵守) */
+  signal?: AbortSignal,
 ): Promise<PageActionResult | null> {
   let url: string;
   try {
@@ -743,12 +865,15 @@ export async function performPageAction(
     url = tab.url;
     // 后台 tab 的计时器被 Chrome 节流(settle/高亮会冻结到分钟级):实际动作前自动激活目标页;
     // resolve/viewport 仅预览(确认卡展示 / 尺寸查询),不抢用户焦点
+    if (signal?.aborted) return null;
     if (action !== 'resolve' && action !== 'viewport' && tab.active !== true) {
       await browser.tabs.update(tabId, { active: true }).catch(() => {});
     }
   } catch {
     return null;
   }
+  // 已取消:resolve 也不再做(免向页面发多余请求),动作一律不派发
+  if (signal?.aborted) return null;
   // scroll 模式轮次:wheel = 合成滚轮优先(模拟鼠标);CDP 附加失败才切 js = 滚动条快路径
   let currentMode: 'wheel' | 'js' = 'wheel';
   // click/fill CDP 优先编排:requestAction 可在 resolve/after 间切换;beforeSummary 供 after 注记
@@ -756,11 +881,14 @@ export async function performPageAction(
   let nextBeforeSummary: unknown = undefined;
   let nextBeforeUrl: string | undefined = undefined;
   const request = async (): Promise<PageActionResult | undefined> => {
+    if (signal?.aborted && requestAction !== 'after') return undefined;
     const res = (await browser.tabs.sendMessage(tabId, {
       type: PAGE_ACTION_MESSAGE,
       action: requestAction,
       mode: currentMode,
-      ...(requestAction === 'after' ? { beforeSummary: nextBeforeSummary, beforeUrl: nextBeforeUrl } : {}),
+      ...(requestAction === 'after'
+        ? { beforeSummary: nextBeforeSummary, beforeUrl: nextBeforeUrl, afterAction: action }
+        : {}),
       ...params,
     })) as PageActionResult | undefined;
     return res;
@@ -797,6 +925,8 @@ export async function performPageAction(
   let cdpActed = false;
   let cdpFirstResult: PageActionResult | null = null;
   if (action === 'click' || action === 'fill') {
+    // 停止后不再解析/派发(已取消的动作连 resolve 请求都不发)
+    if (signal?.aborted) return null;
     const savedAction = requestAction;
     requestAction = 'resolve';
     const rOutcome = await requestWithTimeout();
@@ -824,9 +954,11 @@ export async function performPageAction(
       // 浏览器输入互斥(操作级):完整 click/fill 序列持锁串行;锁内领取连接租约
       // (中途用户解除调试/切 tab 则后续命令失败,不再自动重新附加)
       const runCdpSequence = async (): Promise<void> => {
+        // 锁内首次副作用前再查一次:排队等锁期间被停止的,不得再派发
+        if (signal?.aborted) return;
         const lease = cdpLease();
         if (action === 'click') {
-          const clickState = await dispatchTrustedMouseClick(tabId, cx, cy, lease);
+          const clickState = await dispatchTrustedMouseClick(tabId, cx, cy, lease, signal);
           // not_dispatched = 点击尚未发生,可安全降级合成;partial = 按下已派发,禁止重发
           if (clickState === 'dispatched') cdpActed = true;
           else if (clickState === 'partial_or_unknown') {
@@ -837,22 +969,22 @@ export async function performPageAction(
         }
         // fill:可信点击聚焦 → Ctrl+A 全选(Mac=Cmd) → Backspace 清空 → insertText(非空时) → (Enter 提交)。
         // 点击派发后序列中任何一步未达 → partial_or_unknown(整体未完成,禁止降级重发)
-        const clickState = await dispatchTrustedMouseClick(tabId, cx, cy, lease);
+        const clickState = await dispatchTrustedMouseClick(tabId, cx, cy, lease, signal);
         if (clickState === 'not_dispatched') {
           fillState = 'not_dispatched';
         } else {
           fillState = clickState === 'dispatched' ? 'dispatched' : 'partial_or_unknown';
           if (clickState === 'dispatched') {
-            const selectAll = await dispatchTrustedKey(tabId, 'a', 'KeyA', 65, IS_MAC ? 4 : 2, lease);
+            const selectAll = await dispatchTrustedKey(tabId, 'a', 'KeyA', 65, IS_MAC ? 4 : 2, lease, signal);
             if (selectAll === 'dispatched') {
-              const clear = await dispatchTrustedKey(tabId, 'Backspace', 'Backspace', 8, 0, lease);
+              const clear = await dispatchTrustedKey(tabId, 'Backspace', 'Backspace', 8, 0, lease, signal);
               if (clear === 'dispatched') {
                 if (fillValue !== '') {
-                  const insert = await insertTrustedText(tabId, fillValue, lease);
+                  const insert = await insertTrustedText(tabId, fillValue, lease, signal);
                   if (insert !== 'dispatched') fillState = 'partial_or_unknown';
                 }
                 if (fillState === 'dispatched' && params.submit === 'enter') {
-                  const enter = await dispatchTrustedKey(tabId, 'Enter', 'Enter', 13, 0, lease);
+                  const enter = await dispatchTrustedKey(tabId, 'Enter', 'Enter', 13, 0, lease, signal);
                   if (enter !== 'dispatched') fillState = 'partial_or_unknown';
                 }
               } else fillState = 'partial_or_unknown';
@@ -922,6 +1054,9 @@ export async function performPageAction(
   // P0:CDP 已派发输入时绝不能再发原合成动作(会双击/双填/双提交)——必须先返回
   if (cdpFirstResult) return cdpFirstResult;
 
+  // 已取消:不得再发合成动作(否则停止后仍会点一下)
+  if (signal?.aborted) return null;
+
   let outcome = await requestWithTimeout();
   if (outcome.kind === 'timeout') {
     // 挂死:动作已派发一次,绝不能重发;降级成功,状态由 click_element 的 tab 变化报告补足
@@ -961,6 +1096,8 @@ export async function performPageAction(
     } else {
       const injected = await ensureContentScript(tabId);
       if (!injected) return null;
+      // 补注入等待期间被停止:不得再发第二次动作请求(首次已派发但未确认,如实返回未确认)
+      if (signal?.aborted) return null;
       const retry = await requestWithTimeout();
       if (retry.kind === 'timeout') {
         if (action === 'resolve') return null;
@@ -1014,12 +1151,13 @@ export async function performPageAction(
           vertical ? dirSign * distance : 0,
           800,
           cdpLease(),
+          signal,
         ),
       );
       if (gestureState === 'dispatched') {
         await new Promise<void>((resolve) => setTimeout(resolve, 600));
         baseNotes.push(
-          'cdp_trusted_scroll_gesture: dispatched a smooth scroll gesture via CDP (like a real trackpad swipe); the page should glide naturally.',
+          'cdp_trusted_scroll_gesture: dispatched a smooth scroll gesture via CDP (like a real trackpad swipe). The resulting scroll position was NOT observed from this side — do not assume the page moved; read the page again if the new position matters.',
         );
       } else if (gestureState === 'partial_or_unknown') {
         // 命令已发出但结果未确认:禁止换路径重发(避免双滚)
@@ -1030,6 +1168,8 @@ export async function performPageAction(
         baseNotes.push(
           'cdp_fallback_unavailable: could not attach the debugger (browser-internal page or already inspected by DevTools/another extension).',
         );
+        // 已停止:不得再走 JS 滚动条快路径(那会是停止后的第二次动作)
+        if (signal?.aborted) return null;
         // CDP 不可用 → JS 滚动条快路径(最后承底:chrome:// 页/DevTools 占用;行为与真实鼠标不一致)
         currentMode = 'js';
         const jsOutcome = await requestWithTimeout();
@@ -1057,11 +1197,22 @@ export async function performPageAction(
       notes: baseNotes,
     };
   }
-  const reasons = ['not_found', 'ambiguous', 'option_not_found', 'unsupported_element', 'invalid_value'];
+  // 白名单必须覆盖 content 侧全部可能 reason:漏掉 action_failed / no_element_at_point 会把
+  // “动作执行失败”和“该坐标无元素”都归因成 not_found(诱导模型去改 locator,而问题不在那里)
+  const reasons = [
+    'not_found',
+    'ambiguous',
+    'out_of_range',
+    'option_not_found',
+    'unsupported_element',
+    'invalid_value',
+    'no_element_at_point',
+    'action_failed',
+  ];
   return {
     ok: false,
     url: res.url,
-    reason: reasons.includes(res.reason as never) ? res.reason : 'not_found',
+    reason: reasons.includes(res.reason as never) ? res.reason : 'action_failed',
     matches: Array.isArray(res.matches)
       ? res.matches.flatMap((m) => {
           if (!m || typeof m !== 'object') return [];

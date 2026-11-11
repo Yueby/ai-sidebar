@@ -8,7 +8,22 @@ import {
 } from '@/lib/types';
 import { isThinText, textWindow } from '@/lib/pageTextWindow';
 import { splitSelectorSegments } from '@/lib/domSelector';
+import { topViewportRect } from '@/lib/frameCoords';
+import { occludedAcrossFrames } from '@/lib/frameOcclusion';
 import { clickableCardLabel } from '@/lib/clickableCards';
+import { renderInlineAnchor, renderInlineImage } from '@/lib/inlineMarkdown';
+import { selectContentRoots } from '@/lib/contentRoots';
+import { preferHandwrittenExtraction } from '@/lib/extractionChoice';
+import { BATCH_TEXT_ITEM_LIMIT, clampBatchLinks, selectBatchItems } from '@/lib/elementBatch';
+import {
+  checkFillValue,
+  readFieldValue,
+  renderClickAfterNote,
+  renderFillAfterNote,
+  type FieldLike,
+  type FillCheck,
+} from '@/lib/actionFeedback';
+import { editingHostOf, fieldStructureOf, renderFieldText } from '@/lib/fieldText';
 // type-only:编译期擦除(树节点形状与 sidepanel 侧同源)
 import type { A11yNode } from '@/lib/a11yTree';
 // type-only:编译期擦除,不引入运行时代码(载荷形状与 sidepanel 侧同源)
@@ -21,6 +36,8 @@ export default defineContentScript({
     const TEXT_LIMIT = 12000;
     /** read_element 返回的 outerHTML 字符上限(超出截断并标记) */
     const ELEMENT_HTML_LIMIT = 12000;
+    /** read_element mode='text' 单项可见文本上限(与 html 同量级) */
+    const ELEMENT_TEXT_LIMIT = 12000;
     /** 首提结果低于该长度视为 SPA 未渲染完,等待后重试一次 */
     const SHORT_THRESHOLD = 200;
     /** document.readyState === 'complete' 的最长等待 */
@@ -43,10 +60,54 @@ export default defineContentScript({
     ]);
     const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 
-    /** 计算样式可见性缓存:保证每个元素只调一次 getComputedStyle */
-    const visibilityCache = new WeakMap<Element, boolean>();
+    /**
+     * 计算样式可见性缓存:只保证**单次提取采样**内每个元素一次 getComputedStyle。
+     * 绝不能跨请求/跨采样长期持有 —— 同一节点 visible→hidden→visible 切换后旧结论会一直命中
+     * (曾致隐藏内容泄漏/漏读)。每次读取入口与重试/稳定等待每轮调用 resetVisibilitySample()。
+     */
+    let visibilityCache = new WeakMap<Element, boolean>();
+    /** 祖先链隐藏结论缓存(每采样一份):避免每个后代都重走整条祖先链 */
+    let ancestorHiddenCache = new WeakMap<Element, boolean>();
 
-    /** 隐藏判定:祖先链上的结构性隐藏([hidden]/[aria-hidden] 等)+ 计算样式 */
+    /** 丢弃上一次采样的可见性结论,下一轮重新按当前 DOM 判定 */
+    function resetVisibilitySample(): void {
+      visibilityCache = new WeakMap();
+      ancestorHiddenCache = new WeakMap();
+    }
+
+    /** 跨 shadow 边界取父元素:shadow root 的直接子节点 parentElement 为 null,改走 host */
+    function parentAcrossShadow(node: Element): Element | null {
+      if (node.parentElement) return node.parentElement;
+      const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      const host = root && (root as ShadowRoot).host;
+      return host ?? null;
+    }
+
+    /**
+     * 祖先链(含 shadow host)是否使其不渲染:结构性隐藏([hidden]/[aria-hidden])或
+     * 计算样式 display:none / opacity:0。
+     * 关键:getComputedStyle(后代) 仍报后代自身的 display(浏览器语义),只看目标自身
+     * 会把隐藏面板正文当成可见返回。visibility 可被子级覆盖,故只在目标自身上查(见 isHidden)。
+     */
+    function hiddenByAncestors(el: Element): boolean {
+      const cached = ancestorHiddenCache.get(el);
+      if (cached !== undefined) return cached;
+      const parent = parentAcrossShadow(el);
+      let hidden = false;
+      if (parent) {
+        if (parent.matches('script, style, template, noscript, [hidden], [aria-hidden="true"]')) {
+          hidden = true;
+        } else {
+          const style = getComputedStyle(parent);
+          hidden =
+            style.display === 'none' || style.opacity === '0' || hiddenByAncestors(parent);
+        }
+      }
+      ancestorHiddenCache.set(el, hidden);
+      return hidden;
+    }
+
+    /** 隐藏判定:祖先链上的结构性隐藏([hidden]/[aria-hidden] 等)+ 计算样式(含祖先与 shadow host) */
     function isHidden(el: Element): boolean {
       const cached = visibilityCache.get(el);
       if (cached !== undefined) return cached;
@@ -54,7 +115,11 @@ export default defineContentScript({
         el.closest('script, style, template, noscript, [hidden], [aria-hidden="true"]') !== null;
       if (!hidden) {
         const style = getComputedStyle(el);
-        hidden = style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0';
+        hidden =
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.opacity === '0' ||
+          hiddenByAncestors(el);
       }
       visibilityCache.set(el, hidden);
       return hidden;
@@ -68,14 +133,23 @@ export default defineContentScript({
         .trim();
     }
 
-    /** 行内内容转 Markdown:strong/em → 强调,br → 换行,跳过隐藏/噪音元素 */
+    /** 行内内容转 Markdown:strong/em → 强调,br → 换行,img → 图片, a → 链接,跳过隐藏/噪音元素 */
     function inlineText(node: Node): string {
       if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
       if (node.nodeType !== Node.ELEMENT_NODE) return '';
       const el = node as Element;
       if (isHidden(el) || SKIP_TAGS.has(el.tagName)) return '';
-      if (el.tagName === 'BR') return '\n';
+      if (el.tagName === 'BR') return '\n'; // pre 内的 <br> 仍是换行(空白语义不因过滤而丢)
+      if (el.tagName === 'IMG') {
+        const img = el as HTMLImageElement;
+        return renderInlineImage({
+          alt: img.alt,
+          title: el.getAttribute('title'),
+          src: img.currentSrc || el.getAttribute('src'),
+        });
+      }
       const inner = inlineOf(el);
+      if (el.tagName === 'A') return renderInlineAnchor(el.getAttribute('href'), inner);
       if (el.tagName === 'STRONG' || el.tagName === 'B') {
         const text = inner.trim();
         return text ? `**${text}**` : inner;
@@ -94,9 +168,23 @@ export default defineContentScript({
         .join('');
     }
 
+    /**
+     * pre 内的可见原始文本:**不坍缩空白**(代码/缩进必须原样),但隐藏与 SKIP_TAGS 子树
+     * 一律跳过 —— 旧的 `pre.textContent` 会把 `[hidden]`/display:none 里的内容一起读出来,
+     * 后代过滤在专用渲染路径上被绕过了。
+     */
+    function visiblePreText(node: Node): string {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+      const el = node as Element;
+      if (isHidden(el) || SKIP_TAGS.has(el.tagName)) return '';
+      if (el.tagName === 'BR') return '\n'; // pre 内的 <br> 仍是换行(空白语义不因过滤而丢)
+      return Array.from(el.childNodes).map(visiblePreText).join('');
+    }
+
     /** pre → 围栏代码块,保留内部换行与缩进(不坍缩) */
     function renderPre(pre: Element): string {
-      const code = (pre.textContent ?? '').replace(/\n+$/, '');
+      const code = visiblePreText(pre).replace(/\n+$/, '');
       if (!code.trim()) return '';
       const lang = pre.querySelector('code')?.className.match(/language-([\w#+.-]+)/)?.[1] ?? '';
       // 代码里出现连续反引号时加长围栏,避免提前闭合
@@ -140,7 +228,8 @@ export default defineContentScript({
       const data = rows
         .map((tr) =>
           Array.from((tr as HTMLTableRowElement).cells).map((cell) =>
-            collapseInline(inlineOf(cell)),
+            // cell 自身先过滤:inlineOf 只看后代,隐藏单元格(isHidden 含祖先链)会整格漏出
+            isHidden(cell) ? '' : collapseInline(inlineOf(cell)),
           ),
         )
         .filter((cells) => cells.some((c) => c.length > 0));
@@ -161,18 +250,34 @@ export default defineContentScript({
       ].join('\n');
     }
 
-    /** 递归渲染容器子节点为块列表(含容器内的散落文本) */
+    /**
+     * 递归渲染容器子节点为块列表(含容器内的散落文本)。
+     * 行内级子节点(IMG/A/BR/强调/内联容器)必须走 inlineText 并与相邻文本合并成一个块 ——
+     * 否则 renderBlock 逐个处理会让 IMG 变空、A 丢掉 href(DIV 直接嵌套 emoji/链接时)。
+     */
     function renderChildren(el: Element): string[] {
       const blocks: string[] = [];
+      let inline = '';
+      const flushInline = (): void => {
+        const text = collapseInline(inline);
+        if (text) blocks.push(text);
+        inline = '';
+      };
       el.childNodes.forEach((node) => {
-        if (node.nodeType === Node.ELEMENT_NODE) {
-          const block = renderBlock(node as Element);
-          if (block) blocks.push(block);
-        } else if (node.nodeType === Node.TEXT_NODE) {
-          const text = collapseInline(node.textContent ?? '');
-          if (text) blocks.push(text);
+        if (node.nodeType === Node.TEXT_NODE) {
+          inline += node.textContent ?? '';
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          const child = node as Element;
+          if (INLINE_ROOT_TAGS.has(child.tagName)) {
+            inline += inlineText(child);
+          } else {
+            flushInline();
+            const block = renderBlock(child);
+            if (block) blocks.push(block);
+          }
         }
       });
+      flushInline();
       return blocks;
     }
 
@@ -212,18 +317,80 @@ export default defineContentScript({
       }
     }
 
-    /** 可读性优先:article/main/[role=main](可见时)兜底 body */
-    function selectRoot(): Element {
-      const candidate = document.querySelector('article, main, [role="main"]');
-      return candidate && !isHidden(candidate) ? candidate : (document.body ?? candidate);
+    /** 行内级根标签:渲染其行内 Markdown(A/IMG/强调/内联容器),而不是当容器丢掉根本身 */
+    const INLINE_ROOT_TAGS = new Set([
+      'A', 'IMG', 'BR', 'STRONG', 'EM', 'B', 'I', 'SPAN', 'CODE', 'TIME', 'LABEL', 'SMALL', 'MARK', 'CITE', 'ABBR',
+    ]);
+
+    /**
+     * 根渲染:容器走 renderChildren;叶子/行内根(P/A/IMG/标题/列表/表格)必须含**根本身**,
+     * 否则 read_page root=<p|a|img> 会拿到空文本(renderChildren 只看子节点)。
+     */
+    function renderRootBlocks(root: Element): string[] {
+      // 根级过滤必须最先做:被拒绝的根绝不能走 inlineOf fallback(否则隐藏裸文本泄漏)
+      if (isHidden(root) || SKIP_TAGS.has(root.tagName)) return [];
+      if (INLINE_ROOT_TAGS.has(root.tagName)) {
+        const inline = collapseInline(inlineText(root));
+        return inline ? [inline] : [];
+      }
+      if (root.tagName === 'UL' || root.tagName === 'OL' || root.tagName === 'TABLE' || root.tagName === 'PRE') {
+        const own = renderBlock(root);
+        return own ? [own] : [];
+      }
+      const hasBlockChild = Array.from(root.children).some((c) => !INLINE_ROOT_TAGS.has(c.tagName));
+      if (hasBlockChild) return renderChildren(root);
+      const own = renderBlock(root);
+      if (own) return [own];
+      const inline = collapseInline(inlineOf(root));
+      return inline ? [inline] : [];
     }
 
-    /** 块边界截断:达到上限时停在块尾,不切句子中段 */
+    /** 真正的语义内容根(article/main/[role=main],最外层可见;可能为空,不含 body 回退) */
+    function contentRoots(): Element[] {
+      const candidates = Array.from(document.querySelectorAll('article, main, [role="main"]')).map(
+        (el) => ({ el, hidden: isHidden(el) }),
+      );
+      return selectContentRoots(candidates, (a, b) => a.contains(b));
+    }
+
+    /** 内容根(可读性优先):全部最外层可见语义根;候选为空时回退 body */
+    function selectRoots(): Element[] {
+      const roots = contentRoots();
+      if (roots.length === 0) return document.body ? [document.body] : [];
+      return roots;
+    }
+
+    /** 不让截断把代理对(emoji 等)从中间切开:结束位置落在高位代理后时多取一个码元 */
+    function sliceWithoutSplit(text: string, end: number): string {
+      if (end <= 0) return '';
+      if (end >= text.length) return text;
+      const next = text.charCodeAt(end);
+      const prev = text.charCodeAt(end - 1);
+      const splitPair =
+        prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+      return text.slice(0, splitPair ? end + 1 : end);
+    }
+
+    /**
+     * 块内前缀:预算放不下整块时,尽量在**行边界**截断(保留完整行),
+     * 单行本身超大(表格单元格/无换行长文)时硬切以保证首读有进展。
+     * 行边界若退让超过一半预算(行太长),也退回硬切 —— 预算利用率优先于行完整性。
+     */
+    function blockPrefix(block: string, budget: number): string {
+      if (budget >= block.length) return block;
+      if (budget <= 0) return '';
+      const window = block.slice(0, budget);
+      const newline = window.lastIndexOf('\n');
+      if (newline >= Math.floor(budget * 0.5)) return block.slice(0, newline + 1);
+      return sliceWithoutSplit(block, budget);
+    }
+
+    /** 块边界截断:达到上限时停在块尾,不切句子中段。`sourceLength` = 展示文本对应的**源字符**长度(不含展示用截断标记) */
     function truncateBlocks(
       blocks: string[],
       limit: number,
       anchor: 'head' | 'tail' = 'head',
-    ): { text: string; truncated: boolean } {
+    ): { text: string; truncated: boolean; sourceLength: number } {
       if (anchor === 'tail') {
         // 聊天页/长对话页:最新内容在尾部,反向保留尾部窗口
         let total = 0;
@@ -237,42 +404,57 @@ export default defineContentScript({
         }
         if (kept.length === 0) {
           const last = blocks[blocks.length - 1] ?? '';
+          const tail = last.slice(Math.max(0, last.length - limit));
           return {
-            text: `…(前段内容已截断)\n\n${last.slice(Math.max(0, last.length - limit))}`,
+            text: `…(前段内容已截断)\n\n${tail}`,
             truncated: true,
+            sourceLength: tail.length,
           };
         }
-        return { text: `…(前段内容已截断)\n\n${kept.join('\n\n')}`, truncated: true };
+        const body = kept.join('\n\n');
+        return { text: `…(前段内容已截断)\n\n${body}`, truncated: true, sourceLength: body.length };
       }
       let size = 0;
       for (let i = 0; i < blocks.length; i++) {
         const block = blocks[i];
         if (block === undefined) break;
-        const next = size + (i > 0 ? 2 : 0) + block.length;
-        if (next > limit) {
-          // 首块即超限时只能硬切该块,否则保留到上一个块尾
-          const head = i === 0 ? block.slice(0, limit) : blocks.slice(0, i).join('\n\n');
-          return { text: `${head}\n\n…(内容过长已截断)`, truncated: true };
+        const separator = i > 0 ? 2 : 0;
+        const budget = limit - size - separator;
+        if (budget <= 0) {
+          // 预算刚好被前面的块用尽
+          const head = blocks.slice(0, i).join('\n\n');
+          return { text: `${head}\n\n…(内容过长已截断)`, truncated: true, sourceLength: head.length };
         }
-        size = next;
+        if (block.length > budget) {
+          // 首块即超限/后续块放不下:把该块的前缀也返回,而不是整块推到续读 offset,
+          // 否则“短前缀 + 巨大表格”的首读只剩前缀,预算几乎全部浪费。
+          const head =
+            (i > 0 ? `${blocks.slice(0, i).join('\n\n')}\n\n` : '') + blockPrefix(block, budget);
+          return { text: `${head}\n\n…(内容过长已截断)`, truncated: true, sourceLength: head.length };
+        }
+        size += separator + block.length;
       }
-      return { text: blocks.join('\n\n'), truncated: false };
+      const text = blocks.join('\n\n');
+      return { text, truncated: false, sourceLength: text.length };
     }
 
 
     /** 提取流水线:选根 → 块级遍历 → 轻量 Markdown → 块边界截断 */
-    function extractMarkdown(section: 'head' | 'tail', full = false): {
+    function extractMarkdown(section: 'head' | 'tail', full = false, rootsOverride?: Element[]): {
       text: string;
       truncated: boolean;
       /** 全文长度(截断前) */
       totalLength: number;
+      /** 展示文本对应的源字符长度(不含截断标记);续读 offset 必须用它 */
+      sourceLength: number;
     } {
-      const root = selectRoot();
-      if (!root) return { text: '', truncated: false, totalLength: 0 };
-      const blocks = renderChildren(root);
+      // 显式 root 传入 rootsOverride(隐藏 root 由调用方传空数组);否则多根语义提取
+      const roots = rootsOverride ?? selectRoots();
+      if (roots.length === 0) return { text: '', truncated: false, totalLength: 0, sourceLength: 0 };
+      const blocks = roots.flatMap((root) => renderRootBlocks(root));
       const joined = blocks.join('\n\n');
       // full=true 供续读窗口:返回全文,由调用方按 offset 取窗口后再截断
-      if (full) return { text: joined, truncated: false, totalLength: joined.length };
+      if (full) return { text: joined, truncated: false, totalLength: joined.length, sourceLength: joined.length };
       return { ...truncateBlocks(blocks, TEXT_LIMIT, section), totalLength: joined.length };
     }
 
@@ -350,11 +532,15 @@ export default defineContentScript({
       truncated: boolean;
       /** 全文长度(截断前);续读提示需要它判断“还有没有后半段” */
       totalLength: number;
+      /** 展示文本对应的源字符长度(不含截断标记) */
+      sourceLength: number;
     } | null> {
       try {
         const libs = await loadSemanticLibs();
         if (!libs) return null;
         if (!libs.isProbablyReaderable(document)) return null;
+        // 多面板页:Readability 只抽单篇,会丢掉其余面板 → 交回多根手写提取
+        if (selectRoots().length > 1) return null;
         // Readability 会改写传入的 DOM,必须传克隆
         const parsed = libs.parseReadable(document.cloneNode(true) as Document);
         if (!parsed?.content) return null;
@@ -364,32 +550,36 @@ export default defineContentScript({
         const markdown = libs.convertElementToMarkdown(root).trim();
         if (!markdown) return null;
         // full=true 供续读窗口:返回全文,由调用方按 offset 取窗口后再截断
-        if (full) return { text: markdown, truncated: false, totalLength: markdown.length };
+        if (full) return { text: markdown, truncated: false, totalLength: markdown.length, sourceLength: markdown.length };
         return { ...truncateMarkdownText(markdown, TEXT_LIMIT), totalLength: markdown.length };
       } catch {
         return null;
       }
     }
 
-    /** Markdown 文本的行级截断:块=段落/标题/围栏行,不切行中段 */
+    /** Markdown 文本的行级截断:块=段落/标题/围栏行,不切行中段。`sourceLength` 不含截断标记 */
     function truncateMarkdownText(
       text: string,
       limit: number,
-    ): { text: string; truncated: boolean } {
-      if (text.length <= limit) return { text, truncated: false };
+    ): { text: string; truncated: boolean; sourceLength: number } {
+      if (text.length <= limit) return { text, truncated: false, sourceLength: text.length };
       const lines = text.split('\n');
       let size = 0;
       const kept: string[] = [];
       for (const line of lines) {
-        const cost = line.length + (kept.length > 0 ? 1 : 0);
-        if (size + cost > limit) break;
+        const separator = kept.length > 0 ? 1 : 0;
+        const budget = limit - size - separator;
+        if (budget <= 0) break;
+        if (line.length > budget) {
+          // 放不下整行:返回该行的前缀(单行巨大时硬切),让首读用满预算
+          const head = `${kept.join('\n')}${separator ? '\n' : ''}${sliceWithoutSplit(line, budget)}`;
+          return { text: `${head}\n\n…(内容过长已截断)`, truncated: true, sourceLength: head.length };
+        }
         kept.push(line);
-        size += cost;
+        size += separator + line.length;
       }
-      const first = kept[0] ?? lines[0];
-      // 全部行都放不下时只能硬切首行
-      const head = kept.length > 0 ? kept.join('\n') : (first ?? '').slice(0, limit);
-      return { text: `${head}\n\n…(内容过长已截断)`, truncated: true };
+      const head = kept.join('\n');
+      return { text: `${head}\n\n…(内容过长已截断)`, truncated: true, sourceLength: head.length };
     }
 
     /** SPA 稳定化:等加载完成;首提过短则等待后重试一次 */
@@ -398,6 +588,7 @@ export default defineContentScript({
       waitStableMs = 0,
       waitText?: string,
       offset = 0,
+      root?: string,
     ): Promise<{
       title: string;
       url: string;
@@ -408,18 +599,80 @@ export default defineContentScript({
       totalLength?: number;
       /** 窗口在全文中的真实起点(尾窗不为 0):供上层如实告知“展示的是哪一段” */
       windowStart?: number;
+      /** 窗口在全文中的真实结束位置(不含展示用截断标记):续读 offset 必须用它,不能拿 text.length */
+      windowEnd?: number;
+      /** 显式 root 未命中/非法:如实报错,绝不静默退回整页 */
+      error?: string;
     }> {
       await waitForComplete(READY_TIMEOUT);
+      // 显式 root 在 text/tree 两种模式同义:命中则只在它内部抽取(含开放 shadow root)
+      const rootSelector = typeof root === 'string' ? root.trim() : '';
+      if (rootSelector) {
+        // 非法 selector 与“未命中”必须分开报:querySelectorDeep 内部 catch 会把非法当作 null
+        if (!isValidCssSelector(rootSelector)) {
+          return {
+            title: document.title,
+            url: location.href,
+            text: '',
+            truncated: false,
+            error: `Invalid root selector ${JSON.stringify(rootSelector)}: it is not a valid CSS selector. Pass a valid CSS selector, or omit root to read the whole page.`,
+          };
+        }
+        if (!querySelectorDeep(rootSelector)) {
+          return {
+            title: document.title,
+            url: location.href,
+            text: '',
+            truncated: false,
+            error: `No element matches root selector ${JSON.stringify(rootSelector)} in this tab. Pass a valid CSS selector, or omit root to read the whole page.`,
+          };
+        }
+      }
+      // root 在等待采样中被移除/替换:如实报错,绝不回退整页,也绝不继续读已游离的旧节点
+      const rootGoneResult = (): {
+        title: string;
+        url: string;
+        text: string;
+        truncated: boolean;
+        error: string;
+      } => ({
+        title: document.title,
+        url: location.href,
+        text: '',
+        truncated: false,
+        error: `Root element ${JSON.stringify(rootSelector)} disappeared from the page while sampling (the page re-rendered or removed it). Re-run read_page to read the current page.`,
+      });
       // tail 与 offset 都必须在**未截断全文**上取窗口:先截断再取窗口会让 tail 拿到中段、
       // 让 offset 取不到 12000 之后的内容,且 truncated 会被误报为 false
       // (静默丢末尾、不给续读提示)。
       const wantFull = offset > 0 || section === 'tail';
+      // 显式 root 走手写单根(Readability 面向整篇文档,不能限定区域);否则语义路径优先,
+      // 但语义过薄而可见语义根手写正文明显更长时(单 main 内选错推广)回退完整可见正文
+      const extractOnce = async (): Promise<{ text: string; truncated: boolean; totalLength: number; sourceLength: number } | null> => {
+        // 每轮(首提/过薄重试/稳定等待采样)重新建立可见性缓存
+        resetVisibilitySample();
+        if (rootSelector) {
+          // 稳定等待的每轮都按 selector 重解析:SPA 常用同 ID 新节点替换 root,
+          // 把首次命中的节点当快照会一直读游离旧节点(等不到新内容/误判稳定)。
+          const rootEl = querySelectorDeep(rootSelector);
+          if (!rootEl) return null;
+          return extractMarkdown(section, wantFull, isHidden(rootEl) ? [] : [rootEl]);
+        }
+        const semantic = await extractSemanticMarkdown(wantFull);
+        if (!semantic) return extractMarkdown(section, wantFull);
+        const roots = contentRoots();
+        if (roots.length === 0) return semantic; // 无可见语义根:保留 Readability 降噪
+        const hand = extractMarkdown(section, wantFull, roots);
+        return preferHandwrittenExtraction(semantic, hand) ? hand : semantic;
+      };
       // 语义路径优先;门控不过/库不可用则手写兜底(含 isHidden 可见性过滤)
-      let result = (await extractSemanticMarkdown(wantFull)) ?? extractMarkdown(section, wantFull);
+      let result = await extractOnce();
+      if (!result) return rootGoneResult();
       if (result.text.length < SHORT_THRESHOLD) {
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY));
         // 必须同样传 wantFull:否则过薄重试会把全文覆盖成截断版
-        result = (await extractSemanticMarkdown(wantFull)) ?? extractMarkdown(section, wantFull);
+        result = await extractOnce();
+        if (!result) return rootGoneResult();
       }
       // 有界稳定等待:文本长度连续两次采样一致才算稳定(流式输出/迟到的渲染);后台 tab 节流由 deadline 兜底
       if (waitStableMs > 0) {
@@ -428,7 +681,9 @@ export default defineContentScript({
         const needle = waitText?.trim().toLowerCase();
         while (Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 500));
-          result = (await extractSemanticMarkdown(wantFull)) ?? extractMarkdown(section, wantFull);
+          const sample = await extractOnce();
+          if (!sample) return rootGoneResult();
+          result = sample;
           const found = needle ? result.text.toLowerCase().includes(needle) : false;
           // 过薄(空壳/骨架)不算“稳定”:否则 length 相同会立刻跳出,waitStableMs 对前端渲染页形同虚设
           const settled = result.text.length === lastLen && !isThinText(result.text);
@@ -449,6 +704,7 @@ export default defineContentScript({
           truncated: w.truncated,
           totalLength: w.totalLength,
           windowStart: w.start,
+          windowEnd: w.start + w.text.length,
         };
       }
       if (section === 'tail') {
@@ -461,6 +717,7 @@ export default defineContentScript({
           truncated: w.truncated,
           totalLength: w.totalLength,
           windowStart: w.start,
+          windowEnd: w.start + w.text.length,
         };
       }
       // totalLength 恒回报(截断前真实长度):否则工具侧算不出“还有没有后半段”,续读提示不会出现
@@ -472,6 +729,8 @@ export default defineContentScript({
         truncated: result.truncated,
         totalLength: result.totalLength,
         windowStart: 0,
+        // 源结束位置取 marker-free 的 sourceLength:展示标记不得被算进续读 offset
+        windowEnd: result.sourceLength,
       };
     }
 
@@ -519,41 +778,120 @@ export default defineContentScript({
       return out;
     }
 
+    /** 合法 CSS selector 判定(querySelectorDeep 内部 catch 会把非法 selector 归为 not-found) */
+    function isValidCssSelector(selector: string): boolean {
+      try {
+        document.querySelector(selector);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
     /**
-     * 深度查询:支持 `#shadow-host p` 这类**跨 shadow 边界**的后代选择器。
-     * 朴素的 `el.matches('#host p')` 在 shadow 内部恒为 false——选择器引擎不会把
-     * light DOM 的祖先与 shadow 内的元素链成一条路径,因此必须按段逐层下潜。
+     * 深度查询(单读):光 DOM 原生命中即返回 —— 深层后代选择器不再走分段跨 shadow 扫描
+     * (那是多匹配路径的活,单读只要第一个).原生查不到(典型是 `#host p` 这类跨 shadow
+     * 后代)再按段逐层下潜。
      */
     function querySelectorDeep(selector: string): Element | null {
       try {
-        const direct = document.querySelector(selector);
-        if (direct) return direct;
+        const native = document.querySelector(selector);
+        if (native) return native;
       } catch {
-        return null; // 非法 selector:按 not-found 处理
+        return null; // 非法 selector:与旧行为一致按 not-found 处理
       }
-      // 分段必须引号/括号感知:属性值含空格时(`[aria-label="Save changes"]`)硬切会让
-      // 两段都匹配不到 —— 光 DOM 有 querySelector 回退,影子树内则彻底读不到
+      return groupDescendDeep(selector)[0] ?? null;
+    }
+
+    /**
+     * 本轮匹配去重 + 丢弃被同轮其它 scope 包含的 scope。
+     * 嵌套后代选择器(`div div div …`)下,同名祖先会把同一子树重复展开成组合级路径
+     * (30 层 div / 6 段曾达 76 万次 querySelectorAll);祖先 scope 的扫描结果已覆盖其
+     * 后代的全部匹配,去掉冗余 scope 不改变匹配集合与顺序,只把工作量压到每轮 O(匹配数)。
+     */
+    function uniqueTopScopes(matched: Element[]): Element[] {
+      const unique = Array.from(new Set(matched));
+      if (unique.length < 2) return unique;
+      const scopeSet = new Set(unique);
+      return unique.filter((el) => {
+        for (let ancestor = parentAcrossShadow(el); ancestor; ancestor = parentAcrossShadow(ancestor)) {
+          if (scopeSet.has(ancestor)) return false;
+        }
+        return true;
+      });
+    }
+
+    /**
+     * 多匹配:当前文档 querySelectorAll + 跨 shadow 分段下潜(**与 querySelectorDeep 同一算法**)。
+     * 顺序确定、去重。`#shadow-host p` 这类后代选择器在影子树内必须能取到**全部**匹配 ——
+     * 旧实现只做 `el.matches(整串)`,影子内的匹配恒为 false → 单读成功、批量零项。
+     */
+    function querySelectorAllDeep(selector: string): Element[] {
+      const out: Element[] = [];
+      const seen = new Set<Element>();
+      const add = (el: Element): void => {
+        if (seen.has(el)) return;
+        seen.add(el);
+        out.push(el);
+      };
+      try {
+        for (const el of Array.from(document.querySelectorAll(selector))) add(el);
+      } catch {
+        return out; // 非法 selector:与单读一样按 not-found 处理
+      }
+      groupDescendDeep(selector).forEach(add);
+      return out;
+    }
+
+    /** 分段跨 shadow 下潜(多匹配路径);中间轮去冗余 scope,工作量有界;最后一段是结果,只按身份去重 */
+    function groupDescendDeep(selector: string): Element[] {
       const segments = splitSelectorSegments(selector);
       if (segments.length < 2) {
         // 单段:可能是 shadow 内部的元素
-        const inShadow = queryWithin(document, selector);
-        return inShadow[0] ?? null;
+        try {
+          return queryWithin(document, selector);
+        } catch {
+          return []; // 非法 selector:已回退空结果
+        }
       }
       let scopes: ParentNode[] = [document];
       let matched: Element[] = [];
-      for (const segment of segments) {
+      for (let i = 0; i < segments.length; i += 1) {
+        const segment = segments[i]!;
         matched = [];
         for (const scope of scopes) {
           try {
             matched.push(...queryWithin(scope, segment));
           } catch {
-            return null;
+            return [];
           }
         }
-        if (matched.length === 0) return null;
+        if (matched.length === 0) return [];
+        // 中间段的 matched 只是下一轮的扫描范围 → 可裁掉被祖先 scope 覆盖的重复子树;
+        // 最后一段是**结果本身** → 只按身份去重:外层 `.item` 内嵌内层 `.item` 两项都要,
+        // 祖先裁剪会把合法的嵌套匹配删掉(shadow 内原生 querySelectorAll 无法补回)。
+        matched =
+          i === segments.length - 1 ? Array.from(new Set(matched)) : uniqueTopScopes(matched);
         scopes = matched;
       }
-      return matched[0] ?? null;
+      return matched;
+    }
+
+    /** 项内真实链接(只收真实 href;无 href 的伪 link 不编造 URL;隐藏链接排除) */
+    function collectLinks(root: Element): { text: string; href: string }[] {
+      const out: { text: string; href: string }[] = [];
+      const push = (a: Element): void => {
+        const href = (a.getAttribute('href') ?? '').trim();
+        if (!href || /^javascript:/i.test(href)) return;
+        out.push({ text: collapseInline(inlineOf(a)) || href, href });
+      };
+      if (root.tagName === 'A') push(root);
+      for (const a of Array.from(root.querySelectorAll('a[href]'))) {
+        if (isHidden(a)) continue;
+        push(a);
+        if (out.length >= 20) break;
+      }
+      return out;
     }
 
     /**
@@ -566,19 +904,28 @@ export default defineContentScript({
       role?: string;
       name?: string;
       ordinal?: number;
-    }): Promise<{
-      found: boolean;
-      tagName: string;
-      html: string;
-      truncated: boolean;
-      preview: string;
-      /** 元素为 IMG 或包含 IMG(取前 3 张)时的图片列表;html 之外并列返回 */
-      images: ReturnType<typeof elementImagePayload>[];
-      /** 页面 devicePixelRatio(截图裁剪用) */
-      dpr: number;
-      /** 页面状态指纹(步④) */
-      fingerprint?: string;
-    } | null> {
+    }): Promise<
+      | {
+          found: boolean;
+          tagName: string;
+          html: string;
+          truncated: boolean;
+          /** 可见内容渲染(复用 inline/block 助手:保留 emoji alt/链接/换行,不用 innerText) */
+          text: string;
+          textTruncated: boolean;
+          preview: string;
+          /** 元素为 IMG 或包含 IMG(取前 3 张)时的图片列表;html 之外并列返回 */
+          images: ReturnType<typeof elementImagePayload>[];
+          /** 页面 devicePixelRatio(截图裁剪用) */
+          dpr: number;
+          /** 页面状态指纹(步④) */
+          fingerprint?: string;
+        }
+      | { error: string }
+      | null
+    > {
+      // 单次读取采样:可见性结论只在本轮内复用,跨请求必须重判(visible→hidden→visible)
+      resetVisibilitySample();
       let el: Element | null = null;
       if (typeof target.role === 'string' && target.role.trim()) {
         const libs = await loadAccessibilityLibs();
@@ -590,6 +937,15 @@ export default defineContentScript({
         });
         if (!locator) return null;
         const resolved = resolveLocator(enumerateInteractiveElements(libs), locator);
+        // 序号越界:如实给出候选,不混入 generic "Failed to read element"
+        if (resolved.status === 'out_of_range') {
+          const candidates = resolved.matches
+            .map((m) => `[${m.ordinal}] <${m.tagName}> ${m.preview}`)
+            .join('; ');
+          return {
+            error: `ordinal_out_of_range: only ${resolved.matches.length} element(s) share this role and name, so the requested ordinal does not exist. Existing candidates: ${candidates}. Pass an ordinal in range, or omit ordinal for the first one.`,
+          };
+        }
         if (resolved.status !== 'ok') return null;
         el = resolved.hit.el;
       } else if (typeof target.selector === 'string' && target.selector.trim()) {
@@ -598,6 +954,13 @@ export default defineContentScript({
       if (!el) return null;
       const rawHtml = el.outerHTML;
       const truncated = rawHtml.length > ELEMENT_HTML_LIMIT;
+      // 可编辑字段:按逻辑字段文本返回(与 fill 回读同一契约),避免 text Markdown 用
+      // 双换行 join 块导致空行数被放大;非编辑元素仍走 Markdown 块渲染。
+      const fieldText = editingHostOf(el) ? renderFieldText(el) : null;
+      const textPayload =
+        fieldText === null
+          ? truncateBlocks(renderRootBlocks(el), ELEMENT_TEXT_LIMIT, 'head')
+          : { text: fieldText.slice(0, ELEMENT_TEXT_LIMIT), truncated: fieldText.length > ELEMENT_TEXT_LIMIT };
       const imgEls: HTMLImageElement[] =
         el.tagName === 'IMG'
           ? [el as HTMLImageElement]
@@ -608,10 +971,74 @@ export default defineContentScript({
         tagName: el.tagName.toLowerCase(),
         html: truncated ? rawHtml.slice(0, ELEMENT_HTML_LIMIT) : rawHtml,
         truncated,
+        text: textPayload.text,
+        textTruncated: textPayload.truncated,
         preview: elementPreview(el),
         images,
         dpr: window.devicePixelRatio || 1,
         fingerprint: pageFingerprint(),
+      };
+    }
+
+    /**
+     * 多元素读取(read_element all:true):selector 在**当前文档**匹配 + 既有 shadow 遍历,
+     * 顺序确定(光 DOM 文档序在前,shadow 内部按遍历序),隐藏项过滤,按 itemOffset/limit 分页。
+     */
+    async function resolveElementListPayload(target: {
+      selector: string;
+      mode: 'html' | 'text';
+      limit: number;
+      itemOffset: number;
+    }): Promise<
+      | {
+          found: true;
+          mode: 'html' | 'text';
+          items: { index: number; tagName: string; text: string; truncated: boolean; links: { text: string; href: string }[]; omittedLinks?: number }[];
+          total: number;
+          itemOffset: number;
+          nextOffset: number | null;
+          budgetTruncated: boolean;
+        }
+      | { error: string }
+      | null
+    > {
+      // 单次读取采样(同单元素路径):批量枚举的可见性结论不得跨请求缓存
+      resetVisibilitySample();
+      if (!isValidCssSelector(target.selector)) {
+        return { error: `Invalid selector ${JSON.stringify(target.selector)}: it is not a valid CSS selector.` };
+      }
+      const matched = querySelectorAllDeep(target.selector).filter((el) => !isHidden(el));
+      const total = matched.length;
+      const start = Math.min(Math.max(0, target.itemOffset), total);
+      const slice = matched.slice(start, start + target.limit);
+      const items = slice.map((el, i) => {
+        const raw =
+          target.mode === 'html'
+            ? el.outerHTML
+            : editingHostOf(el)
+              ? renderFieldText(el)
+              : renderRootBlocks(el).join('\n\n');
+        const truncated = raw.length > BATCH_TEXT_ITEM_LIMIT;
+        const clamped = clampBatchLinks(collectLinks(el));
+        return {
+          index: start + i,
+          tagName: el.tagName.toLowerCase(),
+          text: truncated ? raw.slice(0, BATCH_TEXT_ITEM_LIMIT) : raw,
+          truncated,
+          links: clamped.links,
+          omittedLinks: clamped.omitted,
+        };
+      });
+      // 预算覆盖最终序列化正文 + links + 包装/提示(与工具同一 formatter);放不下的条目由 nextOffset 接管
+      const selected = selectBatchItems(items, total, start);
+      return {
+        found: true,
+        mode: target.mode,
+        items: selected.items,
+        total,
+        itemOffset: start,
+        nextOffset: selected.nextOffset,
+        budgetTruncated: selected.budgetTruncated,
       };
     }
 
@@ -860,14 +1287,18 @@ export default defineContentScript({
       checked?: boolean;
     }
 
-    /** 对输入类元素,名称/预览优先用 placeholder/value(大量真实表单只有 placeholder 没有 label) */
+    /**
+     * 对输入类元素,展示预览优先用 placeholder/value(大量真实表单只有 placeholder 没有 label)。
+     * 密码字段绝不回传 value(placeholder 可作展示名)—— 预览会进确认卡与结果文本。
+     */
     function elementActionPreview(el: Element): string {
       if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-        const hint = el.placeholder || el.value;
+        const password = el instanceof HTMLInputElement && isPasswordEl(el);
+        const hint = password ? el.placeholder : el.placeholder || el.value;
         if (hint) return hint.slice(0, 80);
       }
       return elementPreview(el).slice(0, 80);
- }
+    }
 
     /**
      * 图片卡片探测预算:每页最多对这么多个"含 img 的容器"读一次计算样式。
@@ -875,11 +1306,18 @@ export default defineContentScript({
      */
     const CLICKABLE_PROBE_LIMIT = 300;
 
+    /** 纯文字伪按钮:候选/探测双重预算(样式解析昂贵,不做全页无限 getComputedStyle) */
+    const TEXT_CLICKABLE_CANDIDATE_LIMIT = 800;
+    const TEXT_CLICKABLE_PROBE_LIMIT = 200;
+    /** 文字伪按钮的最大文本长度:更长的是容器,不是按钮 */
+    const TEXT_CLICKABLE_MAX_TEXT = 200;
+
     function enumerateInteractiveElements(libs: AccessibilityLibs): EnumeratedElement[] {
       const { getRole, computeAccessibleName, isDisabled } = libs;
       const ordinals = new Map<string, number>();
       const out: EnumeratedElement[] = [];
-      for (const el of collectWalkableElements()) {
+      const walkable = collectWalkableElements();
+      for (const el of walkable) {
         if (!isInteractiveCandidate(el, getRole)) continue;
         const role = effectiveRole(el, getRole);
         if (!role) continue;
@@ -959,6 +1397,54 @@ export default defineContentScript({
         out.push({
           el,
           // 合成 role:无 ARIA 角色但会响应点击。动作侧按字符串匹配 role,故 clickable 可寻址
+          role: 'clickable',
+          name,
+          ordinal,
+          disabled: isDisabled(el),
+          visible: true,
+          hint,
+        });
+      }
+      // ===== 纯文字伪按钮兜底:无 ARIA role、无 img,仅 cursor:pointer 的可点文字叶子 =====
+      // 真实站点常用 <span>显示原文</span> + cursor:pointer(无 role/href/tabindex):图片卡片兜底
+      // (:has(img)) 抓不到它。只取**最小非空文字叶子**(点它会冒泡到父级 handler),排除已有交互
+      // 祖先/后代与巨大容器;候选与探测双重预算封顶,不做全页无限 getComputedStyle。
+      let textCandidates = 0;
+      let textProbed = 0;
+      for (const el of walkable) {
+        if (textProbed >= TEXT_CLICKABLE_PROBE_LIMIT) break;
+        if (listed.has(el) || el.localName === 'img') continue;
+        if (el.children.length > 0) continue; // 最小文字目标:叶子
+        if (el.closest(SEARCH_SKIP_SUBTREE_SELECTOR)) continue;
+        if (
+          el.closest(
+            'a, button, input, select, textarea, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"]',
+          )
+        ) {
+          continue; // 已有交互祖先/本身:不是伪按钮
+        }
+        let nested = false;
+        for (let p = el.parentElement; p; p = p.parentElement) {
+          if (listed.has(p)) {
+            nested = true;
+            break;
+          }
+        }
+        if (nested) continue;
+        const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (!text || text.length > TEXT_CLICKABLE_MAX_TEXT) continue; // 空/巨大容器排除
+        if (!isElementVisible(el)) continue;
+        textCandidates += 1;
+        if (textCandidates > TEXT_CLICKABLE_CANDIDATE_LIMIT) break;
+        textProbed += 1;
+        if (getComputedStyle(el).cursor !== 'pointer') continue;
+        const { name, hint } = clickableCardLabel({ text });
+        const key = `clickable\u0000${name}`;
+        const ordinal = (ordinals.get(key) ?? 0) + 1;
+        ordinals.set(key, ordinal);
+        listed.add(el);
+        out.push({
+          el,
           role: 'clickable',
           name,
           ordinal,
@@ -1311,7 +1797,8 @@ export default defineContentScript({
     ):
       | { status: 'ok'; hit: EnumeratedElement }
       | { status: 'not_found'; alternatives: string[] }
-      | { status: 'ambiguous'; matches: { ordinal: number; tagName: string; preview: string }[] } {
+      | { status: 'ambiguous'; matches: { ordinal: number; tagName: string; preview: string }[] }
+      | { status: 'out_of_range'; matches: { ordinal: number; tagName: string; preview: string }[] } {
       const role = locator.role.trim().toLowerCase();
       const name = locator.name.trim();
       const wanted = locator.ordinal ?? 1;
@@ -1326,15 +1813,15 @@ export default defineContentScript({
         ].slice(0, 8);
         return { status: 'not_found', alternatives };
       }
+      const candidates = (): { ordinal: number; tagName: string; preview: string }[] =>
+        sameKey.map((e) => ({
+          ordinal: e.ordinal,
+          tagName: e.el.tagName.toLowerCase(),
+          preview: elementActionPreview(e.el),
+        }));
       if (wanted > sameKey.length) {
-        return {
-          status: 'ambiguous',
-          matches: sameKey.map((e) => ({
-            ordinal: e.ordinal,
-            tagName: e.el.tagName.toLowerCase(),
-            preview: elementActionPreview(e.el),
-          })),
-        };
+        // 序号越界(如只有 1 个却传 [2]):不是"多义",而是"没有这个序号"——错误归因必须分开
+        return { status: 'out_of_range', matches: candidates() };
       }
       // wanted ∈ [1, sameKey.length] 已由上方检查保证
       return { status: 'ok', hit: sameKey[wanted - 1]! };
@@ -1392,6 +1879,58 @@ export default defineContentScript({
         tagName: e.el.tagName.toLowerCase(),
         preview: elementActionPreview(e.el),
       };
+    }
+
+    /**
+     * 顶层视口坐标 (cx,cy) 上的遮挡判定:沿 frame 链**逐层**做命中测试。
+     * 只判断顶层命中是不是 iframe 不够 —— iframe 内部自己的 overlay 仍会吃掉可信输入,
+     * 使"确认的是 A、点到的是 B"。逐层不可判定时按遮挡处理(降级合成派发,不冒称未遮挡)。
+     */
+    function occludedAtTopPoint(el: Element, cx: number, cy: number): boolean {
+      return occludedAcrossFrames(el, cx, cy);
+    }
+
+    /**
+     * 元素 → actionFeedback 的 duck-typed 字段形状(跨 realm 安全,只用 localName)。
+     * contenteditable 的字段文本按**顶层 editing host** 的逻辑行读取:目标可能只是编辑器里的
+     * 一个段落,只读它的文本会漏掉同宿主里的旧引用/旧段落。
+     */
+    function fieldLikeOf(el: Element): FieldLike {
+      const host = editingHostOf(el);
+      return {
+        localName: el.localName,
+        isConnected: el.isConnected,
+        value: (el as { value?: unknown }).value,
+        isContentEditable: host !== null,
+        text: host && host.isConnected && !isHidden(host) ? renderFieldText(host) : undefined,
+      };
+    }
+
+    /**
+     * fill 值回读:必须基于**重解析后的连接元素**(页面重渲染替换掉的游离节点不可信)。
+     * 仅文本类字段参与核对;select/toggle 的值语义不同,不在此处下结论。
+     */
+    function checkFill(el: Element, expected: string, submitted: boolean): FillCheck {
+      const check = checkFillValue(fieldLikeOf(el), expected, { submitted });
+      const host = editingHostOf(el);
+      // contenteditable:文本匹配之外再报告一次结构事实(残留引用/缩进包裹),
+      // 避免把“文字对”当成“旧格式已清干净”。input/textarea 不适用,不加结构声明。
+      if (host && host.isConnected) check.structure = fieldStructureOf(host);
+      return check;
+    }
+
+    /**
+     * Enter 提交后回读输入框:空值 = 强提交信号;残留全文 = 可能没提交。
+     * 只在元素仍连接时成立(重渲染替换掉的节点不可信)。
+     */
+    function submitReadbackNote(el: Element): string[] {
+      const current = el.isConnected ? readFieldValue(fieldLikeOf(el)) : null;
+      if (current === null) return [];
+      return current.trim() === ''
+        ? ['Input is now empty — the Enter key likely submitted the text.']
+        : [
+            'Note: the text is still in the input field — the Enter key may NOT have submitted it. Consider clicking the send button instead.',
+          ];
     }
 
     /** 动作前反馈:固定定位轮廓高亮 400ms(pointer-events:none,不影响命中测试与页面交互) */
@@ -1518,7 +2057,7 @@ export default defineContentScript({
     }
 
     function isToggleElement(el: Element): boolean {
-      if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return true;
+      if (isInputEl(el) && (inputTypeOf(el) === 'checkbox' || inputTypeOf(el) === 'radio')) return true;
       const role = el.getAttribute('role');
       return (
         role === 'switch' ||
@@ -1531,15 +2070,16 @@ export default defineContentScript({
 
     /** 文本类:input(非按钮型/非日期/范围/色彩等非文本输入)/textarea/contenteditable;checkbox/radio 已被 toggle 分支接走 */
     function isTextLikeElement(el: Element): boolean {
-      if (el instanceof HTMLTextAreaElement) return true;
-      if ((el as HTMLElement).isContentEditable) return true;
-      if (el instanceof HTMLInputElement) {
+      // 判型一律走 localName(跨 realm 安全):同源 iframe 内的元素不是本窗口构造器实例,
+      // instanceof 会漏判 —— 后果是搜索可见的字段在批准后报 unsupported_element,无法填。
+      if (isTextareaEl(el)) return true;
+      if (isInputEl(el)) {
         return ![
           'button', 'submit', 'reset', 'image', 'file', 'hidden', 'checkbox', 'radio',
           'date', 'datetime-local', 'month', 'time', 'week', 'range', 'color',
-        ].includes(el.type);
+        ].includes(inputTypeOf(el));
       }
-      return false;
+      return editingHostOf(el) !== null;
     }
 
     function dispatchInputAndChange(el: Element): void {
@@ -1548,10 +2088,76 @@ export default defineContentScript({
     }
 
     /**
+     * contenteditable 整体替换(Playwright fill 同机制):先聚焦**顶层 editing host**、
+     * 用 Range 选中全部内容,再走浏览器编辑命令写入。
+     * 关键点:
+     * ① 选区必须覆盖整个宿主 —— 只选点到的段落会把新文本写进旧引用/旧 padding 里;
+     * ② 清空用 execCommand('delete') 而不是直接赋值 DOM —— 保留编辑器自身的事件/撤销栈,
+     *    绝不在编辑器拒绝后强改 DOM 再宣称成功;
+     * ③ 清空后若选区落在 blockquote 内,outdent 掉这个空包裹层,避免新文本继承引用缩进;
+     * ④ 不回退 textContent 赋值:写入结果由 after 回读按逻辑字段文本严格核对,失败如实报 mismatch。
+     */
+    function fillContentEditable(host: Element, value: string): string[] {
+      const notes: string[] = [];
+      const doc = host.ownerDocument;
+      const view = doc.defaultView ?? window;
+      try {
+        (host as HTMLElement).focus();
+        const selection = view.getSelection?.();
+        if (!selection) {
+          notes.push('The field selection is unavailable in this frame; no text was written (no direct DOM override was attempted).');
+          return notes;
+        }
+        const range = doc.createRange();
+        range.selectNodeContents(host);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        if (typeof doc.execCommand !== 'function') {
+          notes.push('The editing command API is unavailable in this frame; no text was written (no direct DOM override was attempted).');
+          return notes;
+        }
+        doc.execCommand('delete');
+        // 清空后残留的空包裹层(典型是引用回复的 blockquote):用浏览器 outdent 清掉。
+        // 有界且看进展:只跟随选区对当前 blockquote 包裹,最多 2 层(双层引用);
+        // outdent 没改变最近包裹就立即停,不做盲目命令循环。
+        const nearestQuote = (): Element | null => {
+          const anchor = selection.anchorNode ?? null;
+          const anchorEl =
+            anchor === null
+              ? null
+              : anchor.nodeType === Node.ELEMENT_NODE
+                ? (anchor as Element)
+                : anchor.parentElement;
+          const quote = anchorEl?.closest('blockquote') ?? null;
+          return quote && quote !== host && host.contains(quote) ? quote : null;
+        };
+        let quote = nearestQuote();
+        for (let depth = 0; depth < 2 && quote; depth++) {
+          doc.execCommand('outdent');
+          const next = nearestQuote();
+          if (next === quote) break;
+          quote = next;
+        }
+        if (value !== '') {
+          const inserted = doc.execCommand('insertText', false, value);
+          if (!inserted) {
+            notes.push(
+              'The editor rejected the synthesized text (insertText returned false); the field was left as the editor rendered it.',
+            );
+          }
+        }
+      } catch {
+        notes.push('The synthesized edit failed in this editor; the field was left as the editor rendered it.');
+      }
+      return notes;
+    }
+
+    /**
      * 受控填充(AhYi8 模式,无 CDP 特权层):
      * select 按 value/text 匹配选项;toggle 只收 true/false(原生 click() 切换);
      * 文本类 = focus → 全选 → 原生 prototype setter(绕 React/Vue 值跟踪)→ input/change;
-     * contenteditable = 全选后 execCommand('insertText')(富文本编辑器兼容)。空串 = 明确清空语义。
+     * contenteditable = 聚焦顶层 editing host → 整体选中/清空 → execCommand('insertText')
+     * (见 fillContentEditable)。空串 = 明确清空语义。
      */
     /** 合成 Enter 键序列(fill submit 用;untrusted,与 click 同哲学) */
     function dispatchEnter(el: Element): void {
@@ -1575,21 +2181,21 @@ export default defineContentScript({
       submit?: 'enter',
     ): { notes: string[] } | { fail: { reason: 'option_not_found' | 'unsupported_element' | 'invalid_value'; options?: string[] } } {
       const notes: string[] = [];
-      if (el instanceof HTMLSelectElement) {
-        const target = Array.from(el.options).find(
+      if (isSelectEl(el)) {
+        const target = Array.from((el as HTMLSelectElement).options).find(
           (o) => o.value === value || o.text.trim() === value,
         );
         if (!target) {
           return {
             fail: {
               reason: 'option_not_found',
-              options: Array.from(el.options)
+              options: Array.from((el as HTMLSelectElement).options)
                 .map((o) => o.text.trim())
                 .slice(0, 20),
             },
           };
         }
-        el.value = target.value;
+        (el as HTMLSelectElement).value = target.value;
         dispatchInputAndChange(el);
         return { notes };
       }
@@ -1599,18 +2205,19 @@ export default defineContentScript({
           return { fail: { reason: 'invalid_value' } };
         }
         const target = normalized === 'true';
-        if (el instanceof HTMLInputElement) {
-          if (el.type === 'radio' && !target && el.checked) {
+        if (isInputEl(el)) {
+          const box = el as HTMLInputElement;
+          if (inputTypeOf(el) === 'radio' && !target && box.checked) {
             notes.push('Radio buttons cannot be unchecked directly; select another option instead.');
             return { notes };
           }
-          if (el.checked === target) {
+          if (box.checked === target) {
             notes.push('The element was already in the requested state; nothing changed.');
             return { notes };
           }
-          el.click();
-          if (el.checked !== target) {
-            el.checked = target;
+          box.click();
+          if (box.checked !== target) {
+            box.checked = target;
             dispatchInputAndChange(el);
           }
           return { notes };
@@ -1623,37 +2230,37 @@ export default defineContentScript({
         return { notes };
       }
       if (isTextLikeElement(el)) {
-        (el as HTMLElement).focus();
-        if ((el as HTMLElement).isContentEditable) {
-          const selection = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-          if (value) {
-            document.execCommand('insertText', false, value);
-          } else {
-            document.execCommand('delete');
-          }
-          if ((el.textContent ?? '') !== value) {
-            // execCommand 失败或未生效的兑底:直接改写文本(富文本格式会丢失,但值语义保住)
-            el.textContent = value;
-          }
-          dispatchInputAndChange(el);
-          if (submit === 'enter') dispatchEnter(el);
+        // 原生 input/textarea 即使嵌在可编辑容器里也走原生 setter,不能被宿主分支接管
+        const host = isInputEl(el) || isTextareaEl(el) ? null : editingHostOf(el);
+        if (host) {
+          notes.push(...fillContentEditable(host, value));
+          if (submit === 'enter') dispatchEnter(host);
           return { notes };
         }
+        (el as HTMLElement).focus();
         if (typeof (el as HTMLInputElement).select === 'function') (el as HTMLInputElement).select();
-        const proto =
-          el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-        if (desc?.set) desc.set.call(el, value);
-        else (el as HTMLInputElement).value = value;
+        setNativeValue(el, value);
         dispatchInputAndChange(el);
         if (submit === 'enter') dispatchEnter(el);
         return { notes };
       }
       return { fail: { reason: 'unsupported_element' } };
+    }
+
+    /**
+     * 走**元素所属窗口**的原生 value setter(绕 React/Vue 值跟踪)。
+     * 必须用 ownerDocument.defaultView 的构造器:同源 iframe 内的元素不属于本窗口 realm,
+     * 拿本窗口的 HTMLInputElement.prototype 描述符去 call 会取错原型(或拿不到描述符)。
+     */
+    function setNativeValue(el: Element, value: string): void {
+      const view = (el.ownerDocument?.defaultView ?? window) as Window & {
+        HTMLTextAreaElement?: { prototype: object };
+        HTMLInputElement?: { prototype: object };
+      };
+      const proto = isTextareaEl(el) ? view.HTMLTextAreaElement?.prototype : view.HTMLInputElement?.prototype;
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : undefined;
+      if (desc?.set) desc.set.call(el, value);
+      else (el as HTMLInputElement).value = value;
     }
 
     /** 真实滚轮单 tick ≈ 120px;amount(px)折算 tick 数(1-12),缺省 3 tick ≈ 轻滚一下 */
@@ -1722,6 +2329,16 @@ export default defineContentScript({
       return contentFingerprintAtCenter() !== before;
     }
 
+    /** 滚动容器位置快照(模型可见反馈:实际 before/after 与可滚边界,而非只报“已派发手势”) */
+    function scrollPositionOf(target: Element): { x: number; y: number; maxX: number; maxY: number } {
+      return {
+        x: Math.round(target.scrollLeft),
+        y: Math.round(target.scrollTop),
+        maxX: Math.max(0, Math.round(target.scrollWidth - target.clientWidth)),
+        maxY: Math.max(0, Math.round(target.scrollHeight - target.clientHeight)),
+      };
+    }
+
     /** 滚动:mode='wheel' = 模拟鼠标滚轮(合成 wheel ticks,页面自行响应——原生滚动/snap/劫持切卡/画廊全部一致;
      *  合成不触发浏览器默认滚动,原生滚动页返回 moved:false,由 sidepanel 侧 CDP 可信滚轮接管);
      *  mode='js' = CDP 不可用时的滚动条快路径(不经过页面监听,行为与真实鼠标不一致,仅兜底)。 */
@@ -1732,16 +2349,21 @@ export default defineContentScript({
       mode: 'wheel' | 'js',
     ): Promise<{ notes: string[]; moved: boolean }> {
       if (el) {
+        const scrollerBefore = document.scrollingElement || document.documentElement;
+        const before = scrollPositionOf(scrollerBefore);
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         highlightElement(el);
+        const after = scrollPositionOf(document.scrollingElement || document.documentElement);
         const rect = el.getBoundingClientRect();
         const inView =
           rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
         return {
           moved: true,
-          notes: inView
-            ? [`Scrolled the target element into view.`]
-            : [`Scrolled toward the target element, but it may still be out of view.`],
+          notes: [
+            inView
+              ? `Scrolled the target element into view (scroll position y ${before.y} → ${after.y} of ${after.maxY}).`
+              : `Scrolled toward the target element, but it may still be out of view (scroll position y ${before.y} → ${after.y} of ${after.maxY}).`,
+          ],
         };
       }
       const vertical = direction === 'up' || direction === 'down';
@@ -1750,10 +2372,13 @@ export default defineContentScript({
       // 原生可滚页(document 有余量)直接跳过合成:合成不触发浏览器默认滚动,只有 CDP 手势等效
       if (mode === 'wheel') {
         const scroller = document.scrollingElement || document.documentElement;
+        const before = scrollPositionOf(scroller);
         if (scroller.scrollHeight > scroller.clientHeight + 50) {
           return {
             moved: false,
-            notes: ['Viewport is natively scrollable; wheel ticks alone cannot trigger default scrolling.'],
+            notes: [
+              `Viewport is natively scrollable; wheel ticks alone cannot trigger default scrolling (position y ${before.y} of ${before.maxY}).`,
+            ],
           };
         }
         const center = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
@@ -1764,11 +2389,12 @@ export default defineContentScript({
           dirSign * WHEEL_TICK_PX,
           wheelTickCount(amount),
         );
+        const after = scrollPositionOf(document.scrollingElement || document.documentElement);
         return {
           moved,
           notes: moved
-            ? [`Dispatched wheel ticks; the page responded (content changed).`]
-            : [`Dispatched wheel ticks to the page; content did not change measurably.`],
+            ? [`Dispatched wheel ticks; the page responded (content changed; scroll position y ${before.y} → ${after.y} of ${after.maxY}).`]
+            : [`Dispatched wheel ticks to the page; content did not change measurably (scroll position y ${before.y} → ${after.y} of ${after.maxY}).`],
         };
       }
 
@@ -1786,28 +2412,53 @@ export default defineContentScript({
 
       // 1) 主滚动视口(document.scrollingElement 兼容 quirks/标准模式;注记报告实际位移而非请求量)
       const scroller = document.scrollingElement || document.documentElement;
+      const mainBefore = scrollPositionOf(scroller);
       const mainMoved = applyScroll(scroller, dx, dy);
+      const mainAfter = scrollPositionOf(scroller);
       if (mainMoved > 2) {
-        return { moved: true, notes: [`Scrolled ${direction} by ${mainMoved}px (requested ${delta}px).`] };
+        return {
+          moved: true,
+          notes: [
+            `Scrolled ${direction} by ${mainMoved}px (requested ${delta}px; position ${vertical ? `y ${mainBefore.y} → ${mainAfter.y} of ${mainAfter.maxY}` : `x ${mainBefore.x} → ${mainAfter.x} of ${mainAfter.maxX}`}).`,
+          ],
+        };
       }
       // 2) 视口中心元素的最近可滚容器(覆盖 main/面板/聊天窗等内嵌滚动)
       const center = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
       const container = findScrollableAncestor(center instanceof Element ? center : null, vertical);
       let containerEdge = false;
       if (container) {
+        const containerBefore = scrollPositionOf(container);
         const containerMoved = applyScroll(container, dx, dy);
+        const containerAfter = scrollPositionOf(container);
         if (containerMoved > 2) {
-          return { moved: true, notes: [`Scrolled ${direction} by ${containerMoved}px (requested ${delta}px) inside a scrollable container.`] };
+          return {
+            moved: true,
+            notes: [
+              `Scrolled ${direction} by ${containerMoved}px (requested ${delta}px) inside a scrollable container (position ${vertical ? `y ${containerBefore.y} → ${containerAfter.y} of ${containerAfter.maxY}` : `x ${containerBefore.x} → ${containerAfter.x} of ${containerAfter.maxX}`}).`,
+            ],
+          };
         }
         containerEdge = true;
       }
       if (containerEdge) {
+        const edge = container ? scrollPositionOf(container) : null;
         return {
           moved: false,
-          notes: [`Viewport is not scrollable in this direction; the scrollable container is at its edge.`],
+          notes: [
+            edge
+              ? `Viewport is not scrollable in this direction; the scrollable container is at its edge (position ${vertical ? `y ${edge.y} of ${edge.maxY}` : `x ${edge.x} of ${edge.maxX}`}).`
+              : 'Viewport is not scrollable in this direction; the scrollable container is at its edge.',
+          ],
         };
       }
-      return { moved: false, notes: [`Viewport is not scrollable in this direction; no scrollable content found in the page.`] };
+      const mainPos = scrollPositionOf(scroller);
+      return {
+        moved: false,
+        notes: [
+          `Viewport is not scrollable in this direction; no scrollable content found in the page (position ${vertical ? `y ${mainPos.y} of ${mainPos.maxY}` : `x ${mainPos.x} of ${mainPos.maxX}`}).`,
+        ],
+      };
     }
 
     /** 视口坐标解析(坐标点击):必须是成对的有限数;取整避免子像素抖动 */
@@ -1840,6 +2491,8 @@ export default defineContentScript({
       mode?: unknown;
       beforeSummary?: unknown;
       beforeUrl?: unknown;
+      /** 'after' 请求专用:原动作类型(click/fill)——值回读需知道是 fill 还是 click */
+      afterAction?: unknown;
     }): Promise<PageActionResult> {
       const urlBefore = location.href;
       const action = message.action;
@@ -1870,6 +2523,7 @@ export default defineContentScript({
         if (locator) {
           const res = resolveLocator(enumerateInteractiveElements(libs), locator);
           if (res.status === 'not_found') return { ok: false, url: urlBefore, reason: 'not_found', alternatives: res.alternatives };
+          if (res.status === 'out_of_range') return { ok: false, url: urlBefore, reason: 'out_of_range', matches: res.matches };
           if (res.status === 'ambiguous') return { ok: false, url: urlBefore, reason: 'ambiguous', matches: res.matches };
           target = res.hit.el;
           summary = elementSummary(res.hit);
@@ -1913,29 +2567,29 @@ export default defineContentScript({
             } else if (hit) {
               const afterSummary = elementSummary(hit);
               const before = (message.beforeSummary ?? null) as ResolvedActionElement | null;
-              if (before && afterSummary.preview === before.preview) {
-                notes.push(`after: target still resolves to <${afterSummary.tagName}> "${afterSummary.preview}" — element state unchanged.`);
+              if (message.afterAction === 'fill') {
+                // 值回读只对文本类字段成立(select/toggle 的值语义不同,不做值核对)
+                if (isTextLikeElement(hit.el)) {
+                  const expected = typeof message.value === 'string' ? message.value : '';
+                  notes.push(
+                    renderFillAfterNote(
+                      afterSummary,
+                      checkFill(hit.el, expected, message.submit === 'enter'),
+                    ),
+                  );
+                }
               } else {
-                notes.push(`after: target now resolves to <${afterSummary.tagName}> "${afterSummary.preview}" (was "${before?.preview ?? '?'}").`);
+                // click:只报告目标预览事实,不宣称页面未变/任务完成
+                notes.push(
+                  renderClickAfterNote(
+                    afterSummary,
+                    before ? { tagName: before.tagName, preview: before.preview } : null,
+                  ),
+                );
               }
               // 提交事实信号:回读输入框(仅 Enter 提交场景;元素消失时跳过)
               if (message.submit === 'enter') {
-                try {
-                  const elNow = hit.el as HTMLElement;
-                  const still =
-                    elNow instanceof HTMLInputElement || elNow instanceof HTMLTextAreaElement
-                      ? elNow.value
-                      : (elNow.textContent ?? '');
-                  if (still.trim() === '') {
-                    notes.push('Input is now empty — the Enter key likely submitted the text.');
-                  } else {
-                    notes.push(
-                      'Note: the text is still in the input field — the Enter key may NOT have submitted it. Consider clicking the send button instead.',
-                    );
-                  }
-                } catch {
-                  /* 无法回读,跳过 */
-                }
+                notes.push(...submitReadbackNote(hit.el));
               }
             }
           } catch {
@@ -2002,6 +2656,9 @@ export default defineContentScript({
           if (res.status === 'not_found') {
             return { ok: false, url: urlBefore, reason: 'not_found', alternatives: res.alternatives };
           }
+          if (res.status === 'out_of_range') {
+            return { ok: false, url: urlBefore, reason: 'out_of_range', matches: res.matches };
+          }
           if (res.status === 'ambiguous') {
             return { ok: false, url: urlBefore, reason: 'ambiguous', matches: res.matches };
           }
@@ -2023,15 +2680,15 @@ export default defineContentScript({
         };
         const summary = elementSummary(hit);
         if (action === 'resolve') {
-          // CDP 可信执行前置:元素中心视口坐标(仅当中心落在视口内,视口外 CDP 点击无意义) + 遮挡旗标 + 状态旗标
-          const rect = hit.el.getBoundingClientRect();
+          // CDP 可信执行前置:元素中心**顶层视口**坐标(iframe 内元素必须叠加 frame 偏移,
+          // 不能拿子文档坐标当顶层) + 遮挡旗标 + 状态旗标
+          const rect = topViewportRect(hit.el);
           const hasRect = rect.width > 0 && rect.height > 0;
           const cx = Math.round(rect.left + rect.width / 2);
           const cy = Math.round(rect.top + rect.height / 2);
           const inViewport =
             hasRect && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight;
-          const hitTest = inViewport ? document.elementFromPoint(cx, cy) : null;
-          const occluded = !!(hitTest && !(hitTest === hit.el || hit.el.contains(hitTest) || hitTest.contains(hit.el)));
+          const occluded = inViewport ? occludedAtTopPoint(hit.el, cx, cy) : false;
           return {
             ok: true,
             url: urlBefore,
@@ -2039,7 +2696,13 @@ export default defineContentScript({
             element: summary,
             notes: [],
             ...(inViewport ? { centerPoint: { x: cx, y: cy }, occluded } : {}),
-            canTextInput: isTextLikeElement(hit.el),
+            // contenteditable 不在 CDP 分支填充:CDP 只能点击中心再 Ctrl+A,点击点
+            // 落在引用段落/内边距上会把新文本继承进旧引用结构。它由内容侧聚焦顶层
+            // editing host、整体选中后走编辑命令(见 fillContentEditable),故不标记
+            // 为 CDP 文本输入目标。
+            canTextInput:
+              isTextLikeElement(hit.el) &&
+              (isInputEl(hit.el) || isTextareaEl(hit.el) || editingHostOf(hit.el) === null),
             disabled: hit.disabled === true,
             hidden: hit.visible === false,
           };
@@ -2069,7 +2732,7 @@ export default defineContentScript({
         if (location.href !== urlAfterAct) {
           notes.push(`navigation_started: the page navigated to ${location.href}; element state may have changed.`);
         } else if (!notes.some((n) => n.startsWith('navigation_started'))) {
-          // 步④ Before/After:重解析同一目标对比动作后的元素状态。
+          // 步④ Before/After:重解析同一目标,只对**连接元素**下结论。
           // 仅同 tab 导航时跳过(上下文已重建);settle_skipped(失焦)不跳——后台 DOM 查询正常可用
           try {
             const after = resolveTargetAgain();
@@ -2077,37 +2740,29 @@ export default defineContentScript({
               notes.push('after: the target no longer resolves — the element is gone (often a strong signal the action took effect).');
             } else if (after.status === 'ok') {
               const afterSummary = elementSummary(after.hit);
-              if (afterSummary.preview === summary.preview) {
-                notes.push(`after: target still resolves to <${afterSummary.tagName}> "${afterSummary.preview}" — element state unchanged.`);
+              if (action === 'fill') {
+                // 值回读只对文本类字段成立(select/toggle 的值语义不同,不做值核对)
+                if (isTextLikeElement(after.hit.el)) {
+                  notes.push(
+                    renderFillAfterNote(
+                      afterSummary,
+                      checkFill(after.hit.el, value, submit === 'enter'),
+                    ),
+                  );
+                }
               } else {
-                notes.push(`after: target now resolves to <${afterSummary.tagName}> "${afterSummary.preview}" (was "${summary.preview}").`);
+                // click:只报告目标预览事实,不宣称页面未变/任务完成
+                notes.push(renderClickAfterNote(afterSummary, summary));
+              }
+              // 提交事实信号:回读输入框(不可跨站判定"已提交",但值变化是强信号——
+              // 大多数聊天站发送后会清空输入框;残留全文 = Enter 大概率未生效)
+              if (action === 'fill' && submit === 'enter') {
+                notes.push(...submitReadbackNote(after.hit.el));
               }
             }
             // ambiguous:同名元素变多,语义不明,不注记(避免误导)
           } catch {
             /* After 检查失败不影响动作结果 */
-          }
-        }
-        // 提交事实信号:回读输入框(不可跨站判定"已提交",但值变化是强信号——
-        // 大多数聊天站发送后会清空输入框;残留全文 = Enter 大概率未生效)
-        if (action === 'fill' && submit === 'enter') {
-          try {
-            const elNow = hit.el as HTMLElement;
-            // 页面重渲染替换节点后游离节点的 value 不可信(会产生假阳性/假阴性)
-            if (!elNow.isConnected) return { ok: true, url: location.href, title: document.title, element: summary, notes };
-            const still =
-              elNow instanceof HTMLInputElement || elNow instanceof HTMLTextAreaElement
-                ? elNow.value
-                : (elNow.textContent ?? '');
-            if (still.trim() === '') {
-              notes.push('Input is now empty — the Enter key likely submitted the text.');
-            } else {
-              notes.push(
-                'Note: the text is still in the input field — the Enter key may NOT have submitted it. Consider clicking the send button instead.',
-              );
-            }
-          } catch {
-            /* 元素已被页面重渲染替换:无法回读,跳过 */
           }
         }
         return { ok: true, url: location.href, title: document.title, element: summary, notes };
@@ -2135,10 +2790,23 @@ export default defineContentScript({
             .then(sendResponse)
             .catch(() => sendResponse(null));
           return true;
+        } else if (message.action === 'resolveAll' && typeof message.selector === 'string') {
+          // 多元素读取(read_element all:true):selector 在当前文档 + shadow 内匹配,分页返回
+          resolveElementListPayload({
+            selector: message.selector,
+            mode: message.mode === 'text' ? 'text' : 'html',
+            limit: typeof message.limit === 'number' && message.limit > 0 ? Math.floor(message.limit) : 1,
+            itemOffset: typeof message.itemOffset === 'number' && message.itemOffset > 0 ? Math.floor(message.itemOffset) : 0,
+          })
+            .then(sendResponse)
+            .catch(() => sendResponse(null));
+          return true;
         }
         return;
       }
       if (message?.type === SEARCH_ELEMENT_MESSAGE) {
+        // 每次请求一个可见性采样:跨请求不得复用旧结论
+        resetVisibilitySample();
         // 异步计算(动态导入 dom-accessibility-api):返回 true 保持消息通道开放
         collectInteractiveElements(message.query, message.includeHidden === true)
           .then(sendResponse)
@@ -2146,18 +2814,19 @@ export default defineContentScript({
         return true;
       }
       if (message?.type === PAGE_ACTION_MESSAGE) {
+        resetVisibilitySample();
         runPageAction(message)
           .then(sendResponse)
           .catch((err) => {
             // 不再把异常伪报成 not_found(那会让模型/用户按"元素不存在"去修,而实际是别的问题)
-            if (import.meta.env.DEV) console.warn('[ai-sidebar] page action failed:', err);
+            if (import.meta.env?.DEV) console.warn('[ai-sidebar] page action failed:', err);
             sendResponse({ ok: false, url: location.href, reason: 'action_failed' });
           });
         return true;
       }
       if (message?.type !== READ_PAGE_MESSAGE) {
         // dev 可观测性:未知协议消息告警,便于排查协议漂移(生产零开销)
-        if (import.meta.env.DEV) {
+        if (import.meta.env?.DEV) {
           const type: unknown = message?.type;
           if (typeof type === 'string' && type.startsWith('ai-sidebar/')) {
             console.warn(`[ai-sidebar] content script 收到未知消息类型: ${type}`);
@@ -2168,6 +2837,7 @@ export default defineContentScript({
       // 异步提取:返回 true 保持消息通道开放,完成后 sendResponse
       // 树模式:结构读取(与文本模式共用同一条 read-page 消息)
       if (message.mode === 'tree') {
+        resetVisibilitySample();
         collectA11yTree(message.root).then(sendResponse);
         return true;
       }
@@ -2176,6 +2846,7 @@ export default defineContentScript({
         typeof message.waitStableMs === 'number' ? message.waitStableMs : 0,
         typeof message.waitText === 'string' ? message.waitText : undefined,
         typeof message.offset === 'number' && message.offset > 0 ? Math.round(message.offset) : 0,
+        typeof message.root === 'string' ? message.root : undefined,
       ).then(sendResponse);
       return true;
     });

@@ -23,7 +23,7 @@ const SEARCH_ELEMENT_PARAMS = Type.Object({
         ],
         {
           description:
-            'One or more substrings to filter by (case-insensitive, matched against role or accessible name; ANY match counts — OR semantics). Pass a string (e.g. "submit") or an array for multiple kinds at once (e.g. ["button", "textbox"]). Use it when your target is not in the default list — the unfiltered list is capped at 80 entries.',
+            'One or more substrings to filter by (case-insensitive, matched against role or accessible name; ANY match counts — OR semantics). Pass a string (e.g. "submit") or an actual array for multiple kinds at once (e.g. ["button", "textbox"]) — not a JSON-encoded string. Use it when your target is not in the default list — the unfiltered list is capped at 80 entries.',
         },
       ),
     ),
@@ -53,6 +53,55 @@ export function renderElementLine(el: InteractiveElementInfo): string {
   // 定位线索:hint 是区分"一批无名同类节点"的唯一依据(如 24 张卡片只差图片文件名)
   const hint = el.hint ? ` (${el.hint})` : '';
   return `- ${el.role}${name}${flags.length > 0 ? ` [${flags.join(', ')}]` : ''}${value}${href}${hint}`;
+}
+
+/**
+ * query 归一化(纯函数,可单测):接受 string 或 string[]。
+ * 模型有时会把数组序列化成字符串传进来(`'["button","textbox"]'`)—— 它会被当成单个字面量 term,
+ * 与任何 role/name 都不匹配,静默变成零结果。这里明确拒绝并给出合法示例,不偷偷 JSON.parse,
+ * 也不把它混进正常过滤(否则“找不到”会被错误归因为页面真的没有该元素)。
+ */
+export type SearchQueryParse =
+  | { ok: true; query: string | string[] | undefined }
+  | { ok: false; error: string };
+
+function looksLikeJsonArray(value: string): boolean {
+  if (!value.startsWith('[')) return false;
+  try {
+    return Array.isArray(JSON.parse(value));
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeSearchQuery(raw: unknown): SearchQueryParse {
+  if (raw === undefined || raw === null) return { ok: true, query: undefined };
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, query: undefined };
+    if (looksLikeJsonArray(trimmed)) {
+      return {
+        ok: false,
+        error:
+          `Invalid query: ${JSON.stringify(trimmed)} is a JSON-encoded array, not an array. ` +
+          'Pass an actual array (e.g. ["button", "textbox"]) or a single plain string (e.g. "button").',
+      };
+    }
+    return { ok: true, query: trimmed };
+  }
+  if (Array.isArray(raw)) {
+    if (raw.some((term) => typeof term !== 'string')) {
+      return { ok: false, error: 'Invalid query: every array item must be a string, e.g. ["button", "textbox"].' };
+    }
+    const terms = (raw as string[])
+      .filter((t) => t.trim().length > 0)
+      .map((t) => t.trim());
+    return { ok: true, query: terms.length > 0 ? terms : undefined };
+  }
+  return {
+    ok: false,
+    error: `Invalid query: expected a string or an array of strings, got ${Array.isArray(raw) ? 'array' : typeof raw}.`,
+  };
 }
 
 /**
@@ -102,12 +151,16 @@ export function createSearchElementToolDefinition(): AgentTool<
         };
       }
       const startedAt = performance.now();
-      const rawQuery = args?.query;
+      const parsedQuery = normalizeSearchQuery(args?.query);
+      if (!parsedQuery.ok) {
+        return { content: [{ type: 'text', text: parsedQuery.error }], details: null };
+      }
+      const rawQuery = parsedQuery.query;
       const includeHidden = args?.includeHidden === true;
       const result = await searchElementsInTab(tabId, rawQuery, includeHidden);
       const totalMs = Math.round(performance.now() - startedAt);
       if (!result) {
-        if (import.meta.env.DEV) {
+        if (import.meta.env?.DEV) {
           console.log(`[ai-sidebar] search_element: total ${totalMs}ms (failed: no response from content script)`);
         }
         return {
@@ -120,7 +173,7 @@ export function createSearchElementToolDefinition(): AgentTool<
           details: null,
         };
       }
-      if (import.meta.env.DEV) {
+      if (import.meta.env?.DEV) {
         console.log(
           `[ai-sidebar] search_element: total ${totalMs}ms (content ${result.durationMs}ms, ${result.total} elements, truncated=${result.truncated})`,
         );

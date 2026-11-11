@@ -49,7 +49,7 @@ const READ_PAGE_PARAMS = Type.Object({
   root: Type.Optional(
     Type.String({
       description:
-        "CSS selector limiting the tree to a subtree (e.g. 'main' or '#cart'). Use it when a page is too large and the tree gets truncated, or when you already know which part matters.",
+        "CSS selector limiting the extraction to a subtree (e.g. 'main' or '#cart'), in both text and tree modes. Use it when the page is too large, when the tree gets truncated, or when you already know which region matters. If the selector matches nothing the call fails with an explicit error instead of silently reading the whole page.",
     }),
   ),
   maxDepth: Type.Optional(
@@ -131,7 +131,7 @@ export function createReadPageToolDefinition(
                 '<tree>\n' +
                 treeText +
                 '\n</tree>' +
-                '\n\n(Use click_element / fill_element with the same role, accessible name and [n] ordinal to act on any node listed here — those names and ordinals come from the same enumeration the action tools use, so they can be copied as-is. Nodes marked [hidden] are present but not visible, and cannot be acted on until they are revealed. Nodes with the role clickable have no ARIA role but respond to clicks — address them the same way, by role clickable plus the name and ordinal shown here.)' +
+                '\n\n(Use click_element / fill_element with the same role, accessible name and [n] ordinal to act on the INTERACTIVE nodes listed here (buttons, links, text fields and similar) — those names and ordinals come from the same enumeration the action tools use, so they can be copied as-is. Non-interactive nodes (headings, paragraphs, regions, plain text) are structure only: they cannot be addressed by role + name — read them from this tree, or re-read them with read_element via their #id / CSS selector. Nodes marked [hidden] are present but not visible, and cannot be acted on until they are revealed. Nodes with the role clickable have no ARIA role but respond to clicks — address them the same way, by role clickable plus the name and ordinal shown here.)' +
                 truncatedNote,
             },
           ],
@@ -146,14 +146,17 @@ export function createReadPageToolDefinition(
       const waitText = typeof args?.waitText === 'string' && args.waitText.trim() ? args.waitText.trim() : undefined;
       const requestedOffset =
         typeof args?.offset === 'number' && args.offset > 0 ? Math.round(args.offset) : 0;
-      let page = await extractFromTab(tabId, section, waitStableMs, waitText, requestedOffset);
+      const requestedRoot = typeof args?.root === 'string' && args.root.trim() ? args.root.trim() : undefined;
+      let page = await extractFromTab(tabId, section, waitStableMs, waitText, requestedOffset, requestedRoot);
       let autoRetried = false;
       // 首次读到空白/骨架且调用方没要求等待:自动有界重试(前端渲染页的常见情形)。
       // 不回退到空结果:那会让模型自己猜要不要再等一次,白烧一轮。
-      if (page && waitStableMs === 0 && isThinExtraction(page.text)) {
+      // 显式 root 未命中时不重试(错误已定,重试无意义)。
+      if (page && !page.error && waitStableMs === 0 && isThinExtraction(page.text)) {
         for (const waitMs of THIN_RETRY_WAITS_MS) {
-          const retry = await extractFromTab(tabId, section, waitMs, waitText, requestedOffset);
+          const retry = await extractFromTab(tabId, section, waitMs, waitText, requestedOffset, requestedRoot);
           if (!retry) break;
+          if (retry.error) break;
           if (retry.text.trim().length > page.text.trim().length) {
             page = retry;
             autoRetried = true;
@@ -172,6 +175,12 @@ export function createReadPageToolDefinition(
           details: null,
         };
       }
+      if (page.error) {
+        return {
+          content: [{ type: 'text', text: `read_page_failed: ${page.error}` }],
+          details: { title: page.title, url: page.url },
+        };
+      }
       const waitNote =
         waitText && !page.text.toLowerCase().includes(waitText.toLowerCase())
           ? `Note: waitText "${waitText}" was not found within the wait window — the page may not have reached the expected state.`
@@ -181,17 +190,22 @@ export function createReadPageToolDefinition(
         ? 'Note: this page appears to be a login/signup flow — the site may require authentication before it can be used.'
         : '';
       // 续读指引:截断时给出下一次调用所需的 offset(不再让模型自己摸索后半段怎么取)
-      // 起点取 content 侧回报的**真实窗口起点**(尾窗不为 0)——否则提示会说错“展示的是哪一段”
+      // 起点取 content 侧回报的**真实窗口起点**(尾窗不为 0);结束位置优先取 marker-free 的
+      // windowEnd(展示层“内容过长已截断”标记不得被算进源 offset);root 限定时一并携带
       const shownFrom = page.windowStart ?? requestedOffset;
-      const shownTo = shownFrom + page.text.length;
+      const shownEnd =
+        typeof page.windowEnd === 'number' ? page.windowEnd : shownFrom + page.text.length;
       const truncationNote = page.truncated
-        ? continuationHint(tabId, {
-            text: page.text,
-            start: shownFrom,
-            truncated: true,
-            totalLength: page.totalLength ?? shownTo,
-            omittedBefore: shownFrom > 0,
-          })
+        ? continuationHint(
+            tabId,
+            {
+              start: shownFrom,
+              end: shownEnd,
+              totalLength: page.totalLength ?? shownEnd,
+              omittedBefore: shownFrom > 0,
+            },
+            requestedRoot,
+          )
         : '';
       const retryNote = autoRetried
         ? 'Note: the first extraction came back nearly empty, so the page was read again after a short wait (it appears to be client-rendered).'

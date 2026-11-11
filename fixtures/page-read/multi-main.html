@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>多面板抽取测试台（列表 + 详情 + 隐藏详情）</title>
+  <style>
+    body { font-family: system-ui; margin: 0; color: #0f172a; }
+    header { background: #0f172a; color: #fff; padding: 10px 16px; }
+    header h1 { margin: 0; font-size: 14px; }
+    .panels { display: flex; align-items: flex-start; gap: 12px; padding: 16px; }
+    main, article { flex: 1 1 0; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }
+    h2 { margin: 0 0 8px; font-size: 15px; }
+    p { line-height: 1.7; }
+    ul { padding-left: 20px; }
+    li { margin: 6px 0; }
+    #hidden-detail { display: none; }
+    .marker { font-family: ui-monospace, monospace; background: #f1f5f9; border-radius: 4px; padding: 0 4px; }
+  </style>
+</head>
+<body>
+  <header><h1>多面板抽取测试台</h1></header>
+
+  <!-- 两个并列 <main>:列表 + 详情。read_page 的 text 模式必须两段都读到,
+       只读到列表 = 复现“Readability 单篇抽取丢掉其余面板”的缺陷。 -->
+  <div class="panels">
+    <main id="list-panel">
+      <h2>邮件列表</h2>
+      <p>下面列出收件箱中最近的邮件。列表本身只有标题与摘要,正文在右侧详情面板里。</p>
+      <ul>
+        <li><span class="marker">LIST-ITEM-ONE</span> 项目周会纪要摘要</li>
+        <li><span class="marker">LIST-ITEM-TWO</span> 部署窗口变更通知摘要</li>
+      </ul>
+      <p>列表按时间倒序排列,未读邮件带粗体标记。列表视图不展开邮件正文,避免一次加载过多内容。</p>
+      <p>如需查看某封邮件的完整内容,请在列表中选择它,正文会显示在右侧的详情面板中,而页面 URL 保持不变。</p>
+    </main>
+
+    <article id="detail-panel">
+      <h2>邮件详情</h2>
+      <p><span class="marker">DETAIL-BODY-ALPHA</span> 这是详情面板的正文第一段。它只存在于详情面板中,不在列表里出现。</p>
+      <p><span class="marker">DETAIL-BODY-BETA</span> 这是详情面板的正文第二段。续读(offset)也必须能读到它,否则说明抽取链只认了单篇。</p>
+      <p>详情面板与列表面板是并列的两个内容根(两个 main/article),任何只取文档序第一个根的抽取都会静默丢掉这一整块。</p>
+      <p>注意:本测试台不做真实的邮件收发,仅用于验证正文抽取能否覆盖并列多面板。</p>
+    </article>
+  </div>
+
+  <!-- 隐藏详情:display:none。可见性过滤必须排除它,抽取结果里不得出现 HIDDEN-PANEL-SECRET。 -->
+  <main id="hidden-detail">
+    <h2>隐藏详情</h2>
+    <p><span class="marker">HIDDEN-PANEL-SECRET</span> 这段文字位于 display:none 的面板内,不得出现在任何抽取结果里。</p>
+  </main>
+
+  <footer style="padding: 0 16px 24px; color: #64748b; font-size: 12px;">
+    <p>验收:read_page(text)应同时含 LIST-ITEM-ONE/LIST-ITEM-TWO 与 DETAIL-BODY-ALPHA/DETAIL-BODY-BETA,且不含 HIDDEN-PANEL-SECRET;长页续读(offset)同样如此。</p>
+  </footer>
+</body>
+</html>
