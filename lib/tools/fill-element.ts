@@ -4,8 +4,10 @@ import { i18n } from '#i18n';
 import { toolLabel } from '../toolLabels';
 import { type ToolRisk } from '../types';
 import { performPageAction } from '../pageContext';
-import { requestGate } from '../gate';
+import { requestGate, isGateApproved, gateExecutionSignal, gateDeniedResult } from '../gate';
 import {
+  ACTION_CANCELLED_TEXT,
+  ACTION_INTERRUPTED_TEXT,
   actionAddressing,
   formatActionTarget,
   parseActionTarget,
@@ -64,15 +66,16 @@ const FILL_ELEMENT_PARAMS = Type.Object({
 export function createFillElementToolDefinition(sessionId?: string): AgentTool<typeof FILL_ELEMENT_PARAMS> & {
   risk: ToolRisk;
 } {
-  const gateForRun = (req: Parameters<typeof requestGate>[0]) => requestGate(req, sessionId ?? '');
+  const gateForRun = (req: Parameters<typeof requestGate>[0], signal?: AbortSignal) =>
+    requestGate(req, sessionId ?? '', signal);
   return {
     name: 'fill_element',
     label: toolLabel('fill_element'),
     risk: 'confirm',
     description:
-      'Fill an interactive element on a web page, addressed either by its ARIA locator (role + accessible name + optional ordinal, exactly as listed by search_element) or by a CSS selector (for elements that have no role or accessible name). The element kind is detected automatically: text fields and textareas receive the text via native setter + input/change events (works with React and Vue), selects are matched by option value or visible text, checkboxes/radios/switches accept "true" or "false". An empty string clears a text field. The element is scrolled into view and flashed with an outline for feedback. Defaults to the currently focused tab; pass tabId to act on another tab. Every call requires explicit user approval via a confirmation card showing the target element and the value, unless the user granted this session for this tool and tab.',
+      'Fill an interactive element on a web page, addressed either by its ARIA locator (role + accessible name + optional ordinal, exactly as listed by search_element) or by a CSS selector (for elements that have no role or accessible name). The element kind is detected automatically: text fields and textareas receive the text via native setter + input/change events (works with React and Vue), selects are matched by option value or visible text, checkboxes/radios/switches accept "true" or "false". An empty string clears a text field. The element is scrolled into view and flashed with an outline for feedback. Defaults to the currently focused tab; pass tabId to act on another tab. In request-confirmation mode, each call requires an approval card showing the target and value unless this chat has a temporary grant for the tool and tab. Full-access mode auto-approves this operation.',
     parameters: FILL_ELEMENT_PARAMS,
-    execute: async (toolCallId, args) => {
+    execute: async (toolCallId, args, signal) => {
       const target = parseActionTarget(args);
       if (target.kind === 'error') {
         return { content: [{ type: 'text', text: target.message }], details: null };
@@ -85,7 +88,11 @@ export function createFillElementToolDefinition(sessionId?: string): AgentTool<t
       }
       const { tabId } = tab;
 
-      const resolved = await performPageAction(tabId, 'resolve', addressing);
+      // 停止后不再解析/审批/派发(resolve 返回后再查一次,覆盖 resolve 等待期间 stop)
+      if (signal?.aborted) return { content: [{ type: 'text', text: ACTION_CANCELLED_TEXT }], details: { cancelled: true, tabId } };
+
+      const resolved = await performPageAction(tabId, 'resolve', addressing, signal);
+      if (signal?.aborted) return { content: [{ type: 'text', text: ACTION_CANCELLED_TEXT }], details: { cancelled: true, tabId } };
       if (!resolved) {
         return {
           content: [
@@ -105,26 +112,33 @@ export function createFillElementToolDefinition(sessionId?: string): AgentTool<t
       }
 
       const valuePreview = value.length > 200 ? `${value.slice(0, 200)}… (${value.length} chars)` : value;
-      const approved = await gateForRun({
-        kind: 'confirm',
-        toolName: 'fill_element',
-        label: toolLabel('fill_element'),
-        summary: i18n.t('gateCard.fillElement.summary'),
-        detail: `Fill [${formatActionTarget(target)}] on tab #${tabId} (${resolved.url}) with:\n${JSON.stringify(valuePreview)}\nResolved: <${resolved.element?.tagName}> ${resolved.element?.preview}`,
-        toolCallId,
-        grantable: true,
-        grantScope: `fill_element@${tabId}`,
-      });
-      if (!(approved.kind === 'confirm' && approved.approved)) {
-        return {
-          content: [{ type: 'text', text: 'User denied permission to run this tool.' }],
-          details: { denied: true, tabId, target },
-        };
+      const approved = await gateForRun(
+        {
+          kind: 'confirm',
+          toolName: 'fill_element',
+          label: toolLabel('fill_element'),
+          summary: i18n.t('gateCard.fillElement.summary'),
+          detail: `Fill [${formatActionTarget(target)}] on tab #${tabId} (${resolved.url}) with:\n${JSON.stringify(valuePreview)}\nResolved: <${resolved.element?.tagName}> ${resolved.element?.preview}`,
+          toolCallId,
+          grantable: true,
+          grantScope: `fill_element@${tabId}`,
+        },
+        signal,
+      );
+      if (!isGateApproved(approved)) {
+        return gateDeniedResult(approved, { tabId, target });
       }
+      signal = gateExecutionSignal(approved);
+      // 批准后仍可能已被停止:首次副作用前最后一道闸(已派发的动作绝不重发)
+      if (signal?.aborted) return { content: [{ type: 'text', text: ACTION_CANCELLED_TEXT }], details: { cancelled: true, tabId } };
 
       const submit = args?.submit === 'enter' ? 'enter' : undefined;
-      const result = await performPageAction(tabId, 'fill', { ...addressing, value, submit });
+      const result = await performPageAction(tabId, 'fill', { ...addressing, value, submit }, signal);
       if (!result) {
+        // null 可能来自停止(attach/补注入等待期间取消)——与“不可达”区分开,不谎报失败
+        if (signal?.aborted) {
+          return { content: [{ type: 'text', text: ACTION_INTERRUPTED_TEXT }], details: { cancelled: true, interrupted: true, tabId } };
+        }
         return {
           content: [
             {

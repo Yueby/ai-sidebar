@@ -20,9 +20,9 @@ import { usePageContextRefs } from './hooks/usePageContextRefs';
 import { useCompact } from './hooks/useCompact';
 import { useQuickPrompts } from './hooks/useQuickPrompts';
 import { useFollowUpSuggestions } from './hooks/useFollowUpSuggestions';
-import { clearPendingDraftSaves } from './store/sessionSlice';
+import { clearPendingDraftSaves, clearSessionModeState } from './store/sessionSlice';
 import { replaceAllSessions } from '@/lib/sessionStore';
-import { disposeAllSessionAgents } from '@/lib/agent';
+import { disposeAllSessionAgents, cancelQueuedMessage } from '@/lib/agent';
 import { disposeAllRuntimes } from '@/lib/sessionRuntime';
 import { activeSessionIdItem, sanitizeSessions, sanitizeSettings } from '@/lib/storage';
 import type { SyncBundle } from '@/lib/syncPayload';
@@ -384,14 +384,17 @@ export default function App() {
       }
       // 防 400ms 防抖窗口内的旧会话对象在恢复后落盘回滚(major-4)
       clearPendingDraftSaves();
+      clearSessionModeState();
+      gate.resetGates();
       const store = useAppStore.getState();
       // 远端文件可能被手改/损坏:入库前与本地入口同标准清洗
       const sessions = sanitizeSessions(bundle.sessions);
       // 全部会话数据被替换:释放旧的自持 Agent 与运行时实例(陈旧转录不得残留)
       disposeAllSessionAgents();
       disposeAllRuntimes();
-      await replaceAllSessions(sessions);
-      store.setSessions(sessions);
+      await replaceAllSessions(sessions, () => {
+        store.setSessions(sessions);
+      });
       await store.updateSettings(sanitizeSettings(bundle.settings));
       const restoredActive =
         bundle.activeSessionId && sessions.some((s) => s.id === bundle.activeSessionId)
@@ -693,10 +696,10 @@ export default function App() {
             <div className="w-full shrink-0 px-2.5 pb-1 animate-in fade-in-0 slide-in-from-bottom-2 duration-150 motion-reduce:animate-none">
               <ApprovalSection
                 request={currentGate.request}
-                onApprove={(grant) => gate.handleGateApprove(currentSession!.id, grant)}
-                onDeny={() => gate.handleGateDeny(currentSession!.id)}
-                onAnswer={(answer) => gate.handleGateAnswer(currentSession!.id, answer)}
-                onCancel={() => gate.handleGateCancel(currentSession!.id)}
+                onApprove={(reqId, grant) => gate.handleGateApprove(currentSession!.id, reqId, grant)}
+                onDeny={(reqId) => gate.handleGateDeny(currentSession!.id, reqId)}
+                onAnswer={(reqId, answer) => gate.handleGateAnswer(currentSession!.id, reqId, answer)}
+                onCancel={(reqId) => gate.handleGateCancel(currentSession!.id, reqId)}
               />
             </div>
           )}
@@ -746,17 +749,29 @@ export default function App() {
           <ChatInput
             key={`${activeSessionId ?? 'none'}#${composerNonce}`}
             overlap={!isGateHere && !slashHelpOpen}
-            onSend={(text) => {
+            onSend={(text, targetSessionId) => {
               followUps.clearSuggestions();
-              void chat.handleSendMessage(text);
+              void chat.handleSendMessage(text, targetSessionId);
             }}
             onStop={() => chat.handleStopGeneration(currentSession?.id)}
             isStreaming={isStreamingHere}
             queuedMessages={queuedMessages.filter((q) => q.sessionId === currentSession?.id)}
-            onRemoveQueuedMessage={(id) => removeQueuedMessage(id)}
+            onRemoveQueuedMessage={(id) => {
+              const entry = useAppStore.getState().queuedMessages.find((q) => q.id === id);
+              if (entry?.message) {
+                cancelQueuedMessage(entry.sessionId, entry.message);
+              }
+              removeQueuedMessage(id);
+            }}
             followUpSuggestions={followUps.suggestions}
             onSelectFollowUp={handleSelectPrompt}
             settings={settings}
+            approvalMode={currentSession?.approvalMode ?? 'ask'}
+            onSetApprovalMode={(mode) => {
+              if (!currentSession?.id) return Promise.resolve(false);
+              return useAppStore.getState().setSessionApprovalMode(currentSession.id, mode);
+            }}
+            sessionId={currentSession?.id ?? null}
             onSelectModel={handleSelectModel}
             onChangeReasoningLevel={handleChangeReasoningLevel}
             refTabs={pageContextOn ? draft.refTabs : []}

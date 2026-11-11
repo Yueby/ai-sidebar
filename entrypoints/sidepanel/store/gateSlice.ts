@@ -1,8 +1,15 @@
-import { flushPendingGates, type GateRequest, type GateResponse } from '../gateAdapter';
+import {
+  flushPendingGates,
+  clearSessionGateState,
+  notifySessionApprovalModeChanged,
+  respondToGate,
+  type GateRequest,
+  type GateResponse,
+} from '../gateAdapter';
 
 /** 挂起中的门控请求(按会话隔离:并发 run 各自持有自己的门控) */
 export interface ActiveGate {
-  request: GateRequest;
+  request: GateRequest & { requestId: string };
   resolve: (res: GateResponse) => void;
   /** 归属会话(工具层透传,run 上下文内产生) */
   sessionId: string;
@@ -14,12 +21,18 @@ export interface GateSlice {
   /** 每会话已应答门控数(分页 1/N 用;冲销路径不计数) */
   resolvedGateCounts: Record<string, number>;
   /** lib/gate handler 入口(模块级注册一次) */
-  pushGate: (request: GateRequest, resolve: (res: GateResponse) => void, sessionId: string) => void;
-  /** 四类应答:计数 +1、resolve、收卡;confirm 可携带会话级 grant */
-  approveGate: (sessionId: string, grant?: boolean) => void;
-  denyGate: (sessionId: string) => void;
-  answerGate: (sessionId: string, answer: string) => void;
-  cancelGate: (sessionId: string) => void;
+  pushGate: (
+    request: GateRequest & { requestId: string },
+    resolve: (res: GateResponse) => void,
+    sessionId: string,
+  ) => void;
+  /** 四类应答:计数 +1、resolve、收卡;confirm 可携带会话级 grant;精确核验 requestId */
+  approveGate: (sessionId: string, requestId: string, grant?: boolean) => void;
+  denyGate: (sessionId: string, requestId: string) => void;
+  answerGate: (sessionId: string, requestId: string, answer?: string) => void;
+  cancelGate: (sessionId: string, requestId: string) => void;
+  /** 模式变更冲销:仅撤销本会话 confirm 门控,ask_user 提问保留 */
+  dismissConfirmGates: (sessionId: string) => void;
   /** 冲销挂起门控(安全拒绝):无参 = 全部;传会话 = 仅该会话 */
   dismissPendingGates: (sessionId?: string) => void;
   /** 冲销 + 重置计数:无参 = 全部;传会话 = 仅该会话(会话切换/删除用) */
@@ -32,10 +45,20 @@ type SliceSet = (
 ) => void;
 type SliceGet = () => GateSlice;
 
-/** 应答公共体:无挂起门控则忽略;否则计数 +1、resolve、收卡 */
-function respond(get: SliceGet, set: SliceSet, sessionId: string, resp: GateResponse): void {
+/** 应答公共体:无挂起门控则忽略;requestId 必须为非空 string 且严格匹配，缺/空/错直接 no-op;否则计数 +1、精确响应、收卡 */
+function respond(
+  get: SliceGet,
+  set: SliceSet,
+  sessionId: string,
+  requestId: string,
+  resp: GateResponse,
+): void {
+  if (typeof requestId !== 'string' || !requestId.trim()) return;
   const gate = get().gates[sessionId];
   if (!gate) return;
+  if (!gate.request.requestId || gate.request.requestId !== requestId) {
+    return;
+  }
   set((s) => {
     const gates = { ...s.gates };
     delete gates[sessionId];
@@ -47,6 +70,7 @@ function respond(get: SliceGet, set: SliceSet, sessionId: string, resp: GateResp
       },
     };
   });
+  respondToGate(gate.request.requestId, resp);
   gate.resolve(resp);
 }
 
@@ -68,21 +92,45 @@ export function createGateSlice(set: SliceSet, get: SliceGet): GateSlice {
       set((s) => ({ gates: { ...s.gates, [sessionId]: { request, resolve, sessionId } } }));
     },
 
-    approveGate: (sessionId, grant?: boolean) =>
+    approveGate: (sessionId, requestId, grant?: boolean) =>
       respond(
         get,
         set,
         sessionId,
+        requestId,
         grant ? { kind: 'confirm', approved: true, grant } : { kind: 'confirm', approved: true },
       ),
-    denyGate: (sessionId) => respond(get, set, sessionId, { kind: 'confirm', approved: false }),
-    answerGate: (sessionId, answer) => respond(get, set, sessionId, { kind: 'ask', answer }),
-    cancelGate: (sessionId) => respond(get, set, sessionId, { kind: 'ask', answer: '', cancelled: true }),
+    denyGate: (sessionId, requestId) => respond(get, set, sessionId, requestId, { kind: 'confirm', approved: false }),
+    answerGate: (sessionId, requestId, answer = '') =>
+      respond(get, set, sessionId, requestId, { kind: 'ask', answer }),
+    cancelGate: (sessionId, requestId) =>
+      respond(get, set, sessionId, requestId, { kind: 'ask', answer: '', cancelled: true }),
+
+    dismissConfirmGates: (sessionId) => {
+      notifySessionApprovalModeChanged(sessionId);
+      const gate = get().gates[sessionId];
+      if (gate && gate.request.kind === 'confirm') {
+        set((s) => {
+          const gates = { ...s.gates };
+          delete gates[sessionId];
+          return { gates };
+        });
+        gate.resolve({ kind: 'confirm', approved: false });
+      }
+    },
 
     dismissPendingGates: (sessionId) => {
+      flushPendingGates(sessionId);
       if (sessionId === undefined) {
-        flushPendingGates();
+        const allGates = get().gates;
         set({ gates: {} });
+        for (const g of Object.values(allGates)) {
+          g.resolve(
+            g.request.kind === 'confirm'
+              ? { kind: 'confirm', approved: false }
+              : { kind: 'ask', answer: '', cancelled: true },
+          );
+        }
         return;
       }
       const gate = get().gates[sessionId];
@@ -100,9 +148,17 @@ export function createGateSlice(set: SliceSet, get: SliceGet): GateSlice {
     },
 
     resetGates: (sessionId) => {
+      clearSessionGateState(sessionId);
       if (sessionId === undefined) {
-        flushPendingGates();
+        const allGates = get().gates;
         set({ gates: {}, resolvedGateCounts: {} });
+        for (const g of Object.values(allGates)) {
+          g.resolve(
+            g.request.kind === 'confirm'
+              ? { kind: 'confirm', approved: false }
+              : { kind: 'ask', answer: '', cancelled: true },
+          );
+        }
         return;
       }
       const gate = get().gates[sessionId];

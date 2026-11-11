@@ -22,6 +22,17 @@ export type ActionTarget =
 
 const SELECTOR_MAX = 1000;
 
+/** 停止信号已中止时的工具结果文本(未派发任何动作;已派发的动作绝不重发) */
+export const ACTION_CANCELLED_TEXT =
+  'action_cancelled: generation was stopped before the action was dispatched, so nothing was clicked or filled. Do not assume the page changed.';
+
+/**
+ * 动作已进入 performPageAction 后被中止:可能尚未派发,也可能已派发(无法区分)。
+ * 不得声称“什么都没发生”——模型会据此重复点击/提交这类不可重复的操作。
+ */
+export const ACTION_INTERRUPTED_TEXT =
+  'action_interrupted: generation was stopped or approval was revoked while the action was in flight. It may or may not have taken effect. Re-inspect the page (read_page / search_element) before deciding; do not blindly repeat a click or submit.';
+
 /** 目标参数的纯解析(可单测):缺参/多给/形状不对都给出可行动的英文错误 */
 export function parseActionTarget(args: unknown): ActionTarget {
   const raw = (args ?? {}) as { locator?: unknown; selector?: unknown; x?: unknown; y?: unknown };
@@ -149,6 +160,7 @@ export function renderActionFailure(
   const head: string = {
     not_found: notFound,
     ambiguous: `ambiguous_locator (${result.matches?.length ?? 0} matches): the locator matches multiple elements in tab #${tabId}; pass an ordinal to disambiguate.`,
+    out_of_range: `ordinal_out_of_range: the locator (role + name) exists in tab #${tabId}, but the requested ordinal does not (only ${result.matches?.length ?? 0} element(s) share that role and name). Pass an ordinal in range, or omit ordinal for the first one.`,
     option_not_found: `option_not_found: the select element has no option matching the provided value in tab #${tabId}.`,
     unsupported_element: `unsupported_element: the target element in tab #${tabId} cannot be filled by this tool (only text fields, selects, checkboxes, radios and switches are supported).`,
     no_element_at_point:
@@ -162,6 +174,9 @@ export function renderActionFailure(
   const lines = [head];
   if (result.reason === 'ambiguous' && result.matches?.length) {
     lines.push(...result.matches.map((m) => `- [${m.ordinal}] <${m.tagName}> ${m.preview}`));
+  }
+  if (result.reason === 'out_of_range' && result.matches?.length) {
+    lines.push('Existing candidates:', ...result.matches.map((m) => `- [${m.ordinal}] <${m.tagName}> ${m.preview}`));
   }
   if (result.reason === 'option_not_found' && result.options?.length) {
     lines.push(`Available options: ${result.options.map((o) => JSON.stringify(o)).join(', ')}`);

@@ -4,7 +4,7 @@ import { i18n } from '#i18n';
 import { toolLabel } from '../toolLabels';
 import { type ToolRisk } from '../types';
 import { openTab, findTabByUrl, registerAgentOpenedTab } from '../pageContext';
-import { requestGate } from '../gate';
+import { requestGate, isGateApproved, gateExecutionSignal, gateDeniedResult } from '../gate';
 
 const OPEN_PAGE_PARAMS = Type.Object({
   url: Type.String({
@@ -25,15 +25,15 @@ const OPEN_PAGE_PARAMS = Type.Object({
 export function createOpenPageToolDefinition(sessionId?: string): AgentTool<typeof OPEN_PAGE_PARAMS> & {
   risk: ToolRisk;
 } {
-  const gateForRun = (req: Parameters<typeof requestGate>[0]) => requestGate(req, sessionId ?? '');
+  const gateForRun = (req: Parameters<typeof requestGate>[0], signal?: AbortSignal) => requestGate(req, sessionId ?? '', signal);
   return {
     name: 'open_page',
     label: toolLabel('open_page'),
     risk: 'confirm',
     description:
-      'Open a URL in a browser tab — use it to bring up a page the task needs (e.g. open an AI chat site, a docs page, or a link found in content). If a tab with the same URL already exists it is reused (activated and registered as readable) instead of duplicated. The returned tabId is addressable: read_page / click_element / fill_element. Multi-tab workflows: open several sites with background: true and address each by its returned tabId — note that sites may redirect after loading (re-check identity with search_page if a title looks wrong). Every call requires explicit user approval via a confirmation card unless the user granted this session.',
+      'Open a URL in a browser tab — use it to bring up a page the task needs (e.g. open an AI chat site, a docs page, or a link found in content). If a tab with the same URL already exists it is reused (activated and registered as readable) instead of duplicated. The returned tabId is addressable: read_page / click_element / fill_element. Multi-tab workflows: open several sites with background: true and address each by its returned tabId — note that sites may redirect after loading (re-check identity with search_page if a title looks wrong). In request-confirmation mode, each call requires an approval card unless this chat has a temporary grant for this tool. Full-access mode auto-approves this operation.',
     parameters: OPEN_PAGE_PARAMS,
-    execute: async (toolCallId, args) => {
+    execute: async (toolCallId, args, signal) => {
       const url = typeof args?.url === 'string' ? args.url.trim() : '';
       if (!/^https?:\/\//i.test(url)) {
         return {
@@ -62,14 +62,14 @@ export function createOpenPageToolDefinition(sessionId?: string): AgentTool<type
         toolCallId,
         grantable: true,
         grantScope: 'open_page@*',
-      });
-      if (!(approved.kind === 'confirm' && approved.approved)) {
-        return {
-          content: [{ type: 'text', text: 'User denied permission to run this tool.' }],
-          details: { denied: true, url },
-        };
+      }, signal);
+      if (!isGateApproved(approved)) {
+        return gateDeniedResult(approved, { url });
       }
 
+      signal = gateExecutionSignal(approved);
+      // 复用与新建两条分支都在副作用前复查 signal(此前只有新建分支检查)。
+      if (signal?.aborted) return { content: [{ type: 'text', text: 'Page open cancelled: approval revoked or run stopped.' }], details: { cancelled: true } };
       if (existing) {
         // 复用=**认领为可读**,不是 agent 创建 → 不授予关闭权(用户自己的 tab 仍不可被 close_page 关闭)
         registerAgentOpenedTab(existing.id);
@@ -93,6 +93,7 @@ export function createOpenPageToolDefinition(sessionId?: string): AgentTool<type
         }
       }
 
+      if (signal?.aborted) return { content: [{ type: 'text', text: 'Page open cancelled: approval revoked or run stopped.' }], details: { cancelled: true } };
       const meta = await openTab(url, !background);
       if (!meta) {
         return {

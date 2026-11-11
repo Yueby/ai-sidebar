@@ -4,8 +4,10 @@ import { i18n } from '#i18n';
 import { toolLabel } from '../toolLabels';
 import { type ToolRisk } from '../types';
 import { performPageAction, snapshotTabs, describeTabChanges } from '../pageContext';
-import { requestGate } from '../gate';
+import { requestGate, isGateApproved, gateExecutionSignal, gateDeniedResult } from '../gate';
 import {
+  ACTION_CANCELLED_TEXT,
+  ACTION_INTERRUPTED_TEXT,
   actionAddressing,
   formatActionTarget,
   parseActionTarget,
@@ -66,15 +68,16 @@ const CLICK_ELEMENT_PARAMS = Type.Object({
 export function createClickElementToolDefinition(sessionId?: string): AgentTool<typeof CLICK_ELEMENT_PARAMS> & {
   risk: ToolRisk;
 } {
-  const gateForRun = (req: Parameters<typeof requestGate>[0]) => requestGate(req, sessionId ?? '');
+  const gateForRun = (req: Parameters<typeof requestGate>[0], signal?: AbortSignal) =>
+    requestGate(req, sessionId ?? '', signal);
   return {
     name: 'click_element',
     label: toolLabel('click_element'),
     risk: 'confirm',
     description:
-      'Click an interactive element on a web page, addressed by its ARIA locator (role + accessible name + optional ordinal, exactly as listed by search_element), by a CSS selector (for elements that have no role or accessible name — image cards, custom clickable containers), or by viewport coordinates (x and y, for targets you can only see in a screenshot). The element is scrolled into view, flashed with an outline for feedback, then clicked with a synthetic (untrusted) mouse event sequence — most sites and frameworks respond to it, but a few may require a real user click. If the element is covered by another element, the events are dispatched directly on the target and the result says so. Coordinates are different: nothing is scrolled, flashed or checked, the click simply lands at that point of the current viewport, so read the target position from a fresh screenshot_page first. Defaults to the currently focused tab; pass tabId to act on another tab. Every call requires explicit user approval via a confirmation card unless the user granted this session for this tool and tab.',
+      'Click an interactive element on a web page, addressed by its ARIA locator (role + accessible name + optional ordinal, exactly as listed by search_element), by a CSS selector (for elements that have no role or accessible name — image cards, custom clickable containers), or by viewport coordinates (x and y, for targets you can only see in a screenshot). The element is scrolled into view, flashed with an outline for feedback, then clicked with a synthetic (untrusted) mouse event sequence — most sites and frameworks respond to it, but a few may require a real user click. If the element is covered by another element, the events are dispatched directly on the target and the result says so. Coordinates are different: nothing is scrolled, flashed or checked, the click simply lands at that point of the current viewport, so read the target position from a fresh screenshot_page first. Defaults to the currently focused tab; pass tabId to act on another tab. In request-confirmation mode, each call requires an approval card unless this chat has a temporary grant for the tool and tab. Full-access mode auto-approves this operation.',
     parameters: CLICK_ELEMENT_PARAMS,
-    execute: async (toolCallId, args) => {
+    execute: async (toolCallId, args, signal) => {
       const target = parseActionTarget(args);
       if (target.kind === 'error') {
         return { content: [{ type: 'text', text: target.message }], details: null };
@@ -86,7 +89,11 @@ export function createClickElementToolDefinition(sessionId?: string): AgentTool<
       }
       const { tabId } = tab;
 
-      const resolved = await performPageAction(tabId, 'resolve', addressing);
+      // 停止后不再解析/审批/派发(resolve 返回后再查一次,覆盖 resolve 等待期间 stop)
+      if (signal?.aborted) return { content: [{ type: 'text', text: ACTION_CANCELLED_TEXT }], details: { cancelled: true, tabId } };
+
+      const resolved = await performPageAction(tabId, 'resolve', addressing, signal);
+      if (signal?.aborted) return { content: [{ type: 'text', text: ACTION_CANCELLED_TEXT }], details: { cancelled: true, tabId } };
       if (!resolved) {
         return {
           content: [
@@ -105,27 +112,34 @@ export function createClickElementToolDefinition(sessionId?: string): AgentTool<
         };
       }
 
-      const approved = await gateForRun({
-        kind: 'confirm',
-        toolName: 'click_element',
-        label: toolLabel('click_element'),
-        summary: i18n.t('gateCard.clickElement.summary'),
-        detail: `Click [${formatActionTarget(target)}] on tab #${tabId} (${resolved.url})\nResolved: <${resolved.element?.tagName}> ${resolved.element?.preview}`,
-        toolCallId,
-        grantable: true,
-        grantScope: `click_element@${tabId}`,
-      });
-      if (!(approved.kind === 'confirm' && approved.approved)) {
-        return {
-          content: [{ type: 'text', text: 'User denied permission to run this tool.' }],
-          details: { denied: true, tabId, target },
-        };
+      const approved = await gateForRun(
+        {
+          kind: 'confirm',
+          toolName: 'click_element',
+          label: toolLabel('click_element'),
+          summary: i18n.t('gateCard.clickElement.summary'),
+          detail: `Click [${formatActionTarget(target)}] on tab #${tabId} (${resolved.url})\nResolved: <${resolved.element?.tagName}> ${resolved.element?.preview}`,
+          toolCallId,
+          grantable: true,
+          grantScope: `click_element@${tabId}`,
+        },
+        signal,
+      );
+      if (!isGateApproved(approved)) {
+        return gateDeniedResult(approved, { tabId, target });
       }
+      signal = gateExecutionSignal(approved);
+      // 批准后仍可能已被停止:首次副作用前最后一道闸(已派发的动作绝不重发)
+      if (signal?.aborted) return { content: [{ type: 'text', text: ACTION_CANCELLED_TEXT }], details: { cancelled: true, tabId } };
 
       // target=_blank 链接会开新 tab:前后对比,把新页/焦点变化写进结果,模型不必再猜
       const tabsBefore = await snapshotTabs();
-      const result = await performPageAction(tabId, 'click', addressing);
+      const result = await performPageAction(tabId, 'click', addressing, signal);
       if (!result) {
+        // null 可能来自停止(attach/补注入等待期间取消)——与“不可达”区分开,不谎报失败
+        if (signal?.aborted) {
+          return { content: [{ type: 'text', text: ACTION_INTERRUPTED_TEXT }], details: { cancelled: true, interrupted: true, tabId } };
+        }
         return {
           content: [
             {

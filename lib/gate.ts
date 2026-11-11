@@ -1,13 +1,9 @@
 import type { AgentTool, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { toolLabel } from './toolLabels';
-import { type ToolRisk } from './types';
+import { type ToolRisk, type SessionApprovalMode } from './types';
 
-/**
- * 工具门控契约:UI 确认卡(confirm)与向用户提问(ask)的统一通道。
- * App(侧)经 setGateHandler 注册处理器;未注册期间所有门控请求以 deny/cancelled
- * 快速返回(安全默认,工具在无 UI 时可静默降级)。模型可见文本一律英文。
- */
-export type GateRequest =
+/** UI request identity is assigned by the gate, never by tool arguments. */
+export type GateRequest = (
   | {
       kind: 'confirm';
       toolName: string;
@@ -15,140 +11,210 @@ export type GateRequest =
       summary: string;
       detail?: string;
       toolCallId?: string;
-      /** 会话级 grant:传了 grantScope 才允许用户勾“本会话内允许此类操作” */
       grantable?: boolean;
-      /** grant 免确认范围键(如 `click_element@12`,工具+tab 粒度;由调用方在解析出真实目标后计算) */
       grantScope?: string;
     }
-  | {
-      kind: 'ask';
-      question: string;
-      options?: string[];
-      toolCallId?: string;
-    };
+  | { kind: 'ask'; question: string; options?: string[]; toolCallId?: string }
+) & { requestId?: string };
+
+export interface GateApprovalTicket {
+  readonly signal: AbortSignal;
+  /** Re-read policy as well as the runtime revision at the actual execution boundary. */
+  isValid(): boolean;
+}
 
 export type GateResponse =
-  | {
-      kind: 'confirm';
-      approved: boolean;
-      /** 用户勾了会话级 grant(UI 侧应只在 grantable 时提供) */
-      grant?: boolean;
-    }
+  | { kind: 'confirm'; approved: boolean; grant?: boolean; ticket?: GateApprovalTicket; revoked?: boolean }
   | { kind: 'ask'; answer: string; cancelled?: boolean };
 
-export type GateHandler = (req: GateRequest, sessionId: string) => Promise<GateResponse>;
+const DENIED_TEXT = 'User denied permission to run this tool.';
+const REVOKED_TEXT =
+  "The approval request was cancelled because this chat's approval mode changed; the user did NOT refuse. " +
+  'Call the tool again if the action is still needed.';
 
+/** Tool result for a non-approved confirm gate. A mode-change revocation must not read as a user refusal. */
+export function gateDeniedResult<D extends Record<string, unknown> = Record<never, never>>(
+  res: GateResponse, details?: D,
+): { content: { type: 'text'; text: string }[]; details: { denied: true; revoked?: true } & D } {
+  const revoked = res.kind === 'confirm' && res.revoked === true;
+  return {
+    content: [{ type: 'text', text: revoked ? REVOKED_TEXT : DENIED_TEXT }],
+    details: { denied: true, ...(revoked ? { revoked: true as const } : {}), ...details } as { denied: true; revoked?: true } & D,
+  };
+}
+
+export type GateHandler = (req: GateRequest & { requestId: string }, sessionId: string) => Promise<GateResponse>;
+export type GatePolicyReader = (sessionId: string) => { mode: SessionApprovalMode; revision?: number } | undefined;
 let activeHandler: GateHandler | null = null;
-
-/**
- * 会话级 grant 记录(工具+tab 粒度,如 `click_element@12`)。
- * 模块级 Set 存活于侧边栏 JS 上下文:面板关闭即整体失效(拍板语义,无需持久化)。
- */
-const grantedScopes = new Set<string>();
+let policyReader: GatePolicyReader | null = null;
+let nextRequestId = 0;
+const grantedScopes = new Map<string, Set<string>>();
+const revisions = new Map<string, AbortController>();
 
 interface PendingGate {
-  req: GateRequest;
-  resolve: (res: GateResponse) => void;
+  req: GateRequest & { requestId: string };
   sessionId: string;
+  settle(res: GateResponse): boolean;
 }
-const pending = new Set<PendingGate>();
+const pending = new Map<string, PendingGate>();
 
-/** 门控的否定应答:confirm → deny,ask → cancelled(安全默认) */
 function denyResponse(req: GateRequest): GateResponse {
-  return req.kind === 'confirm'
-    ? { kind: 'confirm', approved: false }
-    : { kind: 'ask', answer: '', cancelled: true };
+  return req.kind === 'confirm' ? { kind: 'confirm', approved: false } : { kind: 'ask', answer: '', cancelled: true };
 }
 
-/** App 注册 UI 门控处理器;传 null 注销 */
+function readPolicy(sessionId: string): ReturnType<GatePolicyReader> {
+  if (!policyReader) return { mode: 'ask' }; // standalone tests / before production wiring
+  try {
+    const policy = policyReader(sessionId);
+    return policy ? { ...policy, mode: policy.mode === 'full' ? 'full' : 'ask' } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function revisionFor(sessionId: string): AbortController {
+  let revision = revisions.get(sessionId);
+  if (!revision) { revision = new AbortController(); revisions.set(sessionId, revision); }
+  return revision;
+}
+
+function invalidate(sessionId: string): void {
+  revisions.get(sessionId)?.abort();
+  revisions.delete(sessionId);
+}
+
+/** Inject a live store reader; an unknown session after registration is always denied. */
+export function setGatePolicyReader(reader: GatePolicyReader | null): void {
+  clearSessionGateState();
+  policyReader = reader;
+}
+
+/**
+ * Replace/unregister UI handler. Old cards are denied before the replacement can answer, but already-approved
+ * execution tickets (any session) stay valid: re-registering a handler says nothing about running actions.
+ */
 export function setGateHandler(handler: GateHandler | null): void {
+  if (activeHandler !== handler) settlePendingGates();
   activeHandler = handler;
 }
 
-/** 冲销 pending 门控请求(confirm→deny,ask→cancelled)。
- *  传 sessionId = 仅冲销该会话(停止/删除单个会话不影响其他并发 run);无参 = 全部 */
-export function flushPendingGates(sessionId?: string): void {
-  for (const entry of pending) {
-    if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
-    entry.resolve(denyResponse(entry.req));
-    pending.delete(entry);
+function settlePendingGates(sessionId?: string): void {
+  for (const entry of pending.values()) {
+    if (sessionId === undefined || entry.sessionId === sessionId) entry.settle(denyResponse(entry.req));
   }
 }
 
-/**
- * 发起门控请求并等待 UI 应答(挂起 agent 工具循环属预期行为,无超时)。
- * handler 未注册或执行抛异常 → 按 deny/cancelled 快速返回。
- * 会话级 grant:命中已记录 scope 时直接 approved(不弹卡、不经 handler);
- * 应答携带 grant 时记录 scope,供同类后续调用短路。
- */
-export function requestGate(req: GateRequest, sessionId: string): Promise<GateResponse> {
-  // 归属缺失 = 非 run 上下文(异常):在 grant 快捷通过之前安全拒绝,绝不悬挂
-  if (!sessionId) return Promise.resolve(denyResponse(req));
-  if (req.kind === 'confirm') {
-    const scope = req.grantScope;
-    // grant = 工具+tab 粒度、面板生命周期(决策 22;不按会话细分)
-    if (scope && grantedScopes.has(scope)) {
-      return Promise.resolve({ kind: 'confirm', approved: true });
+/** Call synchronously on either mode change. Ask-user requests and other sessions are untouched. */
+export function notifySessionApprovalModeChanged(sessionId: string): void {
+  // Settle cards first (flagged as revoked): invalidate() aborts the signal, whose listener would settle them as plain denials.
+  for (const entry of pending.values()) {
+    if (entry.sessionId === sessionId && entry.req.kind === 'confirm') {
+      entry.settle({ kind: 'confirm', approved: false, revoked: true });
     }
   }
-  const h = activeHandler;
-  if (!h) return Promise.resolve(denyResponse(req));
+  invalidate(sessionId);
+  grantedScopes.delete(sessionId);
+}
+
+/** Delete/restore/unmount: runtime grants and tickets are never persisted or inherited by a restored ID. */
+export function clearSessionGateState(sessionId?: string): void {
+  flushPendingGates(sessionId);
+  if (sessionId === undefined) grantedScopes.clear();
+  else grantedScopes.delete(sessionId);
+}
+
+/** Cancel pending gates and approved execution tickets; retain temporary grants unless explicitly cleared. */
+export function flushPendingGates(sessionId?: string): void {
+  if (sessionId === undefined) for (const id of revisions.keys()) invalidate(id);
+  else invalidate(sessionId);
+  settlePendingGates(sessionId);
+}
+
+/** Identity-aware UI settlement: an old card cannot answer its successor. */
+export function respondToGate(requestId: string, response: GateResponse): boolean {
+  return pending.get(requestId)?.settle(response) ?? false;
+}
+
+export function isGateApproved(response: GateResponse): boolean {
+  return response.kind === 'confirm' && response.approved && response.ticket?.isValid() === true;
+}
+
+/** Propagate this signal through all asynchronous preparation to the last side-effect boundary. */
+export function gateExecutionSignal(response: GateResponse): AbortSignal | undefined {
+  return response.kind === 'confirm' ? response.ticket?.signal : undefined;
+}
+
+export function requestGate(req: GateRequest, sessionId: string, signal?: AbortSignal): Promise<GateResponse> {
+  const policy = readPolicy(sessionId);
+  if (!sessionId || !policy || signal?.aborted) return Promise.resolve(denyResponse(req));
+  const request = { ...req, requestId: `gate-${++nextRequestId}` };
+  // Ask-user must survive mode changes; only confirm tickets depend on a policy revision.
+  const revision = req.kind === 'confirm' ? revisionFor(sessionId) : undefined;
+  const executionSignal = revision
+    ? (signal ? AbortSignal.any([signal, revision.signal]) : revision.signal)
+    : signal;
+  const ticket: GateApprovalTicket = {
+    signal: executionSignal ?? new AbortController().signal,
+    isValid: () => {
+      const current = readPolicy(sessionId);
+      return !executionSignal?.aborted && revisions.get(sessionId) === revision &&
+        !!current && current.mode === policy.mode && current.revision === policy.revision;
+    },
+  };
+  const approved = (): GateResponse => ({ kind: 'confirm', approved: true, ticket });
+  if (req.kind === 'confirm' && (policy.mode === 'full' ||
+    (req.grantable && req.grantScope && grantedScopes.get(sessionId)?.has(req.grantScope)))) {
+    return Promise.resolve(approved());
+  }
+  const handler = activeHandler;
+  if (!handler) return Promise.resolve(denyResponse(req));
   return new Promise<GateResponse>((resolve) => {
-    const entry: PendingGate = { req, resolve, sessionId };
-    pending.add(entry);
-    h(req, sessionId)
-      .then((res) => {
-        const scope = req.kind === 'confirm' ? req.grantScope : undefined;
-        if (res.kind === 'confirm' && res.grant && scope) grantedScopes.add(scope);
-        resolve(res);
-      })
-      .catch(() => resolve(denyResponse(req)))
-      .finally(() => pending.delete(entry));
+    const onAbort = () => entry.settle(denyResponse(req));
+    const entry: PendingGate = {
+      req: request, sessionId,
+      settle(res) {
+        if (pending.get(request.requestId) !== entry) return false;
+        pending.delete(request.requestId);
+        executionSignal?.removeEventListener('abort', onAbort);
+        if (res.kind !== req.kind || executionSignal?.aborted ||
+          (req.kind === 'confirm' && !ticket.isValid())) {
+          resolve(res.kind === 'confirm' && !res.approved && res.revoked ? { kind: 'confirm', approved: false, revoked: true } : denyResponse(req));
+          return true;
+        }
+        if (req.kind === 'confirm' && res.kind === 'confirm') {
+          if (res.approved && res.grant && req.grantable && req.grantScope) {
+            let scopes = grantedScopes.get(sessionId);
+            if (!scopes) { scopes = new Set(); grantedScopes.set(sessionId, scopes); }
+            scopes.add(req.grantScope);
+          }
+          resolve(res.approved ? { ...res, ticket } : { kind: 'confirm', approved: false, ...(res.revoked ? { revoked: true } : {}) });
+        } else resolve(res);
+        return true;
+      },
+    };
+    pending.set(request.requestId, entry);
+    executionSignal?.addEventListener('abort', onAbort, { once: true });
+    // Handle synchronous handler throws too; late promises can never settle another request.
+    Promise.resolve().then(() => pending.has(request.requestId) ? handler(request, sessionId) : denyResponse(req))
+      .then((res) => entry.settle(res), () => entry.settle(denyResponse(req)));
   });
 }
 
-/**
- * confirm 路径包装:执行前发 confirm 门控,approved 才执行原工具;
- * denied/未注册 → 返回英文拒绝文本(作为正常 tool result,模型可继续)。
- * detail 默认静态串;传 detailFromArgs 可按本次调用参数动态生成
- * (如 execute_js 预览待执行代码),返回空串时回退静态 detail。
- */
+/** Confirm wrapper. Inner tools must carry the ticket signal through their own async preparation. */
 export function createGatedTool<T extends { name: string }>(
-  tool: T,
-  summary: string,
-  detail?: string,
-  detailFromArgs?: (args: unknown) => string,
-  sessionId?: string,
+  tool: T, summary: string, detail?: string, detailFromArgs?: (args: unknown) => string, sessionId?: string,
 ): T & { risk: ToolRisk } {
   const base = tool as unknown as AgentTool;
   return {
     ...tool,
     risk: 'confirm',
-    execute: async (
-      toolCallId: string,
-      params: unknown,
-      signal?: AbortSignal,
-      onUpdate?: AgentToolUpdateCallback,
-    ) => {
-      const res = await requestGate(
-        {
-          kind: 'confirm',
-          toolName: base.name,
-          label: toolLabel(base.name),
-          summary,
-          detail: (detailFromArgs?.(params) ?? detail) || undefined,
-          toolCallId,
-        },
-        sessionId ?? '',
-      );
-      if (!(res.kind === 'confirm' && res.approved)) {
-        return {
-          content: [{ type: 'text', text: 'User denied permission to run this tool.' }],
-          // 结构化拒绝标志(UI 用它替代文本嗅探;历史消息无此标志仍走嗅探兜底)
-          details: { denied: true },
-        };
-      }
-      return base.execute(toolCallId, params, signal, onUpdate);
+    execute: async (toolCallId: string, params: unknown, signal?: AbortSignal, onUpdate?: AgentToolUpdateCallback) => {
+      const res = await requestGate({
+        kind: 'confirm', toolName: base.name, label: toolLabel(base.name), summary,
+        detail: (detailFromArgs?.(params) ?? detail) || undefined, toolCallId,
+      }, sessionId ?? '', signal);
+      if (!isGateApproved(res)) return gateDeniedResult(res);
+      return base.execute(toolCallId, params, gateExecutionSignal(res), onUpdate);
     },
   } as T & { risk: ToolRisk };
 }

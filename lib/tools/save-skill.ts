@@ -35,13 +35,13 @@ export function createSaveSkillToolDefinition(sessionId?: string): AgentTool<typ
     label: toolLabel('save_skill'),
     risk: 'confirm',
     description:
-      'Create or update a skill — a reusable set of instructions that appears in this sidebar\'s skill catalog for future conversations. Use it when the user asks you to remember how to do something in a reusable way, or to install a skill they pointed you at (fetch its SKILL.md first and show the user what it says). Saving a skill changes what future conversations are told, so every save needs explicit user approval via a confirmation card; show the user the plan before calling. Passing an existing name updates that skill. Built-in skills cannot be overwritten.',
+      'Create or update a skill — a reusable set of instructions that appears in this sidebar\'s skill catalog for future conversations. Use it when the user asks you to remember how to do something in a reusable way, or to install a skill they pointed you at (fetch its SKILL.md first and show the user what it says). Saving a skill changes what future conversations are told, so each save needs an approval card in request-confirmation mode; full-access mode auto-approves saving; show the user the plan before calling. Passing an existing name updates that skill. Built-in skills cannot be overwritten.',
     parameters: SAVE_SKILL_PARAMS,
-    execute: async (_toolCallId, args) => {
+    execute: async (_toolCallId, args, signal) => {
       const name = typeof args?.name === 'string' ? args.name : '';
       const description = typeof args?.description === 'string' ? args.description : '';
       const content = typeof args?.content === 'string' ? args.content : '';
-      const res = await saveSkill({ name, description, content, source: 'user' });
+      const res = await saveSkill({ name, description, content, source: 'user' }, signal);
       if (!res.ok) {
         return { content: [{ type: 'text', text: res.error }], details: null };
       }

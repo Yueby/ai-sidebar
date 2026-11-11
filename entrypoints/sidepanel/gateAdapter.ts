@@ -7,11 +7,16 @@ export type {
   GateRequest,
   GateResponse,
   GateHandler,
+  GatePolicyReader,
 } from '@/lib/gate';
 
 export {
   setGateHandler,
+  setGatePolicyReader,
+  notifySessionApprovalModeChanged,
+  clearSessionGateState,
   flushPendingGates,
+  respondToGate,
   requestGate,
   createGatedTool,
 } from '@/lib/gate';

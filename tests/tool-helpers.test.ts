@@ -51,23 +51,49 @@ test('textWindow:超长时给出精确的下一次 offset,且能一路读到结�
   assert.ok(joined.includes('line-59-'), '结尾也在内(续读确实能读到文末)');
 });
 
-test('textWindow:offset 落在行中时对齐到下一行,start 反映真实位置', () => {
+test('textWindow:offset 落在行中时源窗口仍连续无缝(不跳过未返回字符)', () => {
   const full = 'aaa\nbbb\nccc';
   const w = textWindow(full, 2, 100);
-  assert.equal(w.start, 4, '对齐到第 2 行行首');
-  assert.equal(w.text, 'bbb\nccc');
+  assert.equal(w.start, 2, '起点就是请求的 offset');
+  assert.equal(w.text, 'a\nbbb\nccc', '从 offset 起连续返回,不跳过行内前缀');
   assert.equal(w.truncated, true, '前面丢掉了内容也要标记截断');
+});
+
+// R08:多次续读必须能逐字重建全文。旧的“对齐到下一行”会在 offset 落在行中时
+// 跳过 raw.slice(0, nl+1) 的字符,重建结果少于全文(静默丢正文)。
+test('textWindow:连续窗口能逐字重建全文(行中 offset 不丢字)', () => {
+  const full = 'aaa\nbbb\nccc';
+  let offset = 0;
+  let rebuilt = '';
+  let guard = 0;
+  for (;;) {
+    const w = textWindow(full, offset, 5);
+    assert.equal(w.start, offset, '每个窗口必须从请求的 offset 开始');
+    rebuilt += w.text;
+    if (w.nextOffset === null) break;
+    offset = w.nextOffset;
+    if (++guard > 50) throw new Error('续读未收敛');
+  }
+  assert.equal(rebuilt, full, '逐窗拼接必须等于全文');
 });
 
 test('continuationHint:给出可直接照用的 offset 调用;无剩余时不给调用指引', () => {
   const mid = textWindow('a'.repeat(500), 0, 200);
-  const hint = continuationHint(42, mid);
+  const hint = continuationHint(42, { start: mid.start, end: mid.start + mid.text.length, totalLength: mid.totalLength });
   assert.ok(hint.includes('"tabId":42'), '带上 tabId');
   assert.ok(hint.includes(`"offset":${mid.nextOffset}`), '带上精确的下一次 offset');
 
   const done = textWindow('small', 0, 12000);
-  const endHint = continuationHint(42, done);
+  const endHint = continuationHint(42, { start: done.start, end: done.start + done.text.length, totalLength: done.totalLength });
   assert.ok(!endHint.includes('To read the rest'), '读完就不该再引导续读');
+});
+
+// R10:限定 root 的续读必须把 root 一并带回 —— 否则区域 offset 会被当成整页 offset。
+test('continuationHint:root 限定时续读调用携带同一 root', () => {
+  const hint = continuationHint(9, { start: 0, end: 12000, totalLength: 30000 }, '#region');
+  assert.match(hint, /"root":"#region"/, 'JSON 调用必须带 root');
+  assert.match(hint, /same root "#region"/, '必须说明 offset 相对该子树');
+  assert.ok(!continuationHint(9, { start: 0, end: 12000, totalLength: 30000 }).includes('"root"'), '无 root 时不注入');
 });
 
 test('isThinExtraction:空白/骨架判为过薄,正常正文不判', () => {
@@ -250,7 +276,12 @@ test('续读提示:尾窗要说明“前面被省略”以及怎么往回读', (
   const LIMIT = 200;
   const full = 'x'.repeat(500) + '\n文末标记：ZEBRA-7391';
   const tail = textWindow(full, Math.max(0, full.length - LIMIT), LIMIT);
-  const hint = continuationHint(7, { ...tail, omittedBefore: tail.start > 0 });
+  const hint = continuationHint(7, {
+    start: tail.start,
+    end: tail.start + tail.text.length,
+    totalLength: tail.totalLength,
+    omittedBefore: tail.start > 0,
+  });
   assert.ok(/showing characters \d+-\d+ of \d+/.test(hint), '必须如实告知展示的是哪一段');
   assert.ok(/Characters before \d+ were omitted/.test(hint), '必须说明前面还有内容');
   assert.ok(/pass a smaller offset/.test(hint), '必须告诉怎么往回读');

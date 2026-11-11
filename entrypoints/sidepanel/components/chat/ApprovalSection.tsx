@@ -32,12 +32,12 @@ import {
 import { cn } from '@/lib/utils';
 
 interface ApprovalSectionProps {
-  request: GateRequest;
-  /** grant:确认卡上“暂时允许”勾选态(仅 grantable 的 confirm 会传;工具+当前页粒度,关面板失效) */
-  onApprove: (grant?: boolean) => void;
-  onDeny: () => void;
-  onAnswer: (answer: string) => void;
-  onCancel: () => void;
+  request: GateRequest & { requestId: string };
+  /** grant:确认卡上“暂时允许”勾选态(仅 grantable 的 confirm 会传;工具+当前页粒度,当前聊天有效,关面板失效) */
+  onApprove: (requestId: string, grant?: boolean) => void;
+  onDeny: (requestId: string) => void;
+  onAnswer: (requestId: string, answer: string) => void;
+  onCancel: (requestId: string) => void;
 }
 
 export function ApprovalSection({
@@ -63,20 +63,20 @@ export function ApprovalSection({
   const handleApproveClick = () => {
     if (pendingAction) return;
     setPendingAction('approve');
-    onApprove(grantChecked || undefined);
+    onApprove(request.requestId, grantChecked || undefined);
   };
 
   const handleDenyClick = () => {
     if (pendingAction) return;
     setPendingAction('deny');
-    onDeny();
+    onDeny(request.requestId);
   };
 
   const handleCancelClick = (e?: React.MouseEvent) => {
     if (e) e.preventDefault();
     if (pendingAction) return;
     setPendingAction('cancel');
-    onCancel();
+    onCancel(request.requestId);
   };
 
   const handleFormSubmit = (e?: React.FormEvent) => {
@@ -85,8 +85,22 @@ export function ApprovalSection({
     const answer = (isCustomInput || !selectedChoice ? customText.trim() : selectedChoice) || customText.trim();
     if (!answer) return;
     setPendingAction('answer');
-    onAnswer(answer);
+    onAnswer(request.requestId, answer);
   };
+
+  // 提问卡 (ask_user) 选项: 无论是否 confirm 均无条件执行 Hook, 保持渲染间 Hook 调用顺序与数量恒定 (R05)
+  const askOptions = request.kind === 'ask' ? request.options : undefined;
+  const hasChoices = Boolean(askOptions && askOptions.length > 0);
+  const questionnaireItems = useMemo(
+    () => [
+      {
+        name: 'answer',
+        required: false,
+        choices: askOptions?.map((opt) => ({ value: opt })),
+      },
+    ],
+    [askOptions]
+  );
 
   const isConfirm = request.kind === 'confirm';
 
@@ -207,18 +221,6 @@ export function ApprovalSection({
   }
 
   // 2. 提问卡 (ask_user): 官方 Questionnaire 单问题子集
-  const hasChoices = Boolean(request.options && request.options.length > 0);
-  const questionnaireItems = useMemo(
-    () => [
-      {
-        name: 'answer',
-        required: false,
-        choices: request.options?.map((opt) => ({ value: opt })),
-      },
-    ],
-    [request.options]
-  );
-
   return (
     <div className="rounded-lg border border-border bg-card p-3 text-xs text-foreground shadow-xs">
       <Questionnaire
@@ -258,7 +260,7 @@ export function ApprovalSection({
                       onDoubleClick={() => {
                         if (pendingAction) return;
                         setPendingAction('answer');
-                        onAnswer(opt);
+                        onAnswer(request.requestId, opt);
                       }}
                       className="min-h-0 py-1.5 px-2.5 text-xs transition-colors"
                     >

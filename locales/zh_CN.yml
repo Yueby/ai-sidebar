@@ -139,7 +139,7 @@ approval:
   customPlaceholder: 输入你的自定义回答...
   submit: 提交
   grantLabel: 暂时允许对当前页执行「{label}」
-  grantHint: 关面板后恢复询问
+  grantHint: 当前聊天有效，关闭面板后失效
   deny: 拒绝
   denying: 拒绝中…
   allow: 允许
@@ -147,6 +147,18 @@ approval:
   allowRemember: 允许并记住
   skip: 跳过
   skipping: 跳过中…
+
+approvalMode:
+  ask: 请求确认
+  full: 完全访问
+  askTooltip: 敏感操作（执行 JS、保存技能、修改页面等）需逐次确认
+  fullTooltip: 本聊天中的所有操作均免审批自动执行，刷新或关闭面板依然生效
+  dirtyTooltip: 审批模式未能持久化到磁盘，请点击重试
+  dialogTitle: 开启完全访问模式
+  dialogDesc: "开启后，当前聊天中的所有工具调用（包括在网页中执行 JavaScript、保存/覆盖技能、修改或删除页面等）将不再弹出确认提示，自动批准执行。请确保你信任当前对话所涉及的网页与模型指令。\n\n此设置仅对当前聊天生效并随会话持久化保存。"
+  dialogConfirm: 确认开启
+  dialogCancel: 取消
+  failedToast: 切换审批模式失败，请重试
 
 context:
   roleUser: 用户

@@ -9,7 +9,7 @@ import { createGatedTool } from '../gate';
 
 const EXECUTE_JS_PARAMS = Type.Object({
   tabId: Type.Number({ description: 'Id of the tab to run the script in (referenced tabs are annotated with tabId in the <page-refs> block of user messages)' }),
-  code: Type.String({ description: 'JavaScript source code to execute in the page. The completion value of the last statement is returned as JSON — end with a small expression (e.g. `({title: document.title, count: results.length})`) instead of relying on console output.' }),
+  code: Type.String({ description: "JavaScript source code to execute in the page. The script's completion value — the value of its last evaluated expression — is returned as JSON; undefined is returned as the string \"undefined\", and results longer than 8000 characters are truncated." }),
   world: Type.Optional(
     Type.Union([Type.Literal('user_script'), Type.Literal('main')], {
       description: "Execution world. 'user_script' (default) runs in an isolated user-script world with full DOM access but without JavaScript globals defined by the page; 'main' runs in the page's main world and can access page-defined JS state, which is more privileged — use it only when the page's own state is needed.",
@@ -34,9 +34,9 @@ export function createExecuteJsToolDefinition(
     label: toolLabel('execute_js'),
     risk: 'confirm',
     description:
-      'Execute JavaScript in a user-referenced tab and return the result — use it to read or compute page data that read_page / read_element cannot provide (e.g. state defined by the page itself, computed values), or to manipulate page state when the user asks for it. Do not use it to locate page elements or to perform clicks/typing — use search_element to find elements and click_element / fill_element to act on them. This tool runs arbitrary code in the page and can be destructive: every run requires explicit user approval via a confirmation card showing your code, so explain your intent before calling. Prefer read_page / read_element for plain content extraction; use this tool only when they are insufficient.',
+      'Execute JavaScript in a user-referenced tab and return the result — use it to read or compute page data that read_page / read_element cannot provide (e.g. state defined by the page itself, computed values), or to manipulate page state when the user asks for it. Do not use it to locate page elements or to perform clicks/typing — use search_element to find elements and click_element / fill_element to act on them. This tool runs arbitrary code in the page and can be destructive: request-confirmation mode requires an approval card showing your code on every run; full-access mode auto-approves execution, so explain your intent before calling. Prefer read_page / read_element for plain content extraction; use this tool only when they are insufficient.',
     parameters: EXECUTE_JS_PARAMS,
-    execute: async (_toolCallId, args) => {
+    execute: async (_toolCallId, args, signal) => {
       const tabId = args?.tabId;
       if (
         typeof tabId !== 'number' ||
@@ -62,7 +62,7 @@ export function createExecuteJsToolDefinition(
         };
       }
       const world: PageScriptWorld = args?.world === 'main' ? 'main' : 'user_script';
-      const res = await executePageScript(tabId, code, world);
+      const res = await executePageScript(tabId, code, world, signal);
       return {
         content: [{ type: 'text', text: res.ok ? res.result : res.error }],
         details: { tabId, world },

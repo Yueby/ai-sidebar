@@ -139,7 +139,7 @@ approval:
   customPlaceholder: Type your custom answer...
   submit: Submit
   grantLabel: Allow this page for "{label}" for now
-  grantHint: Asks again after the panel is closed
+  grantHint: Valid for this chat, resets when panel closes
   deny: Deny
   denying: Denying…
   allow: Allow
@@ -147,6 +147,18 @@ approval:
   allowRemember: Allow & remember
   skip: Skip
   skipping: Skipping…
+
+approvalMode:
+  ask: Ask for confirmation
+  full: Full access
+  askTooltip: Sensitive actions (JS execution, skill saving, page modifications) require confirmation
+  fullTooltip: All actions in this chat execute automatically without approval, persists across panel closes
+  dirtyTooltip: Approval mode failed to persist to disk; click to retry
+  dialogTitle: Enable Full Access Mode
+  dialogDesc: "Once enabled, all tool calls in this chat session (including executing JavaScript in web pages, saving/overwriting skills, and modifying or deleting pages) will execute automatically without confirmation prompts. Ensure you trust the web pages and model instructions involved.\n\nThis setting only applies to the current chat session and is persisted with it."
+  dialogConfirm: Enable
+  dialogCancel: Cancel
+  failedToast: Failed to switch approval mode, please try again
 
 context:
   roleUser: User

@@ -15,21 +15,30 @@ export function useGate() {
   const denyGate = useAppStore((s) => s.denyGate);
   const answerGate = useAppStore((s) => s.answerGate);
   const cancelGate = useAppStore((s) => s.cancelGate);
+  const dismissConfirmGates = useAppStore((s) => s.dismissConfirmGates);
   const dismissPendingGates = useAppStore((s) => s.dismissPendingGates);
   const resetGates = useAppStore((s) => s.resetGates);
   const resetResolvedGateCount = useAppStore((s) => s.resetResolvedGateCount);
 
-  // 门控响应回调(store action 薄层,按会话);approve 携带会话级 grant 勾选态
+  // 门控响应回调(store action 薄层,按会话与 requestId 精确核对);approve 携带会话级 grant 勾选态
   const handleGateApprove = useCallback(
-    (sessionId: string, grant?: boolean) => approveGate(sessionId, grant),
+    (sessionId: string, requestId: string, grant?: boolean) =>
+      approveGate(sessionId, requestId, grant),
     [approveGate],
   );
-  const handleGateDeny = useCallback((sessionId: string) => denyGate(sessionId), [denyGate]);
+  const handleGateDeny = useCallback(
+    (sessionId: string, requestId: string) => denyGate(sessionId, requestId),
+    [denyGate],
+  );
   const handleGateAnswer = useCallback(
-    (sessionId: string, answer: string) => answerGate(sessionId, answer),
+    (sessionId: string, requestId: string, answer?: string) =>
+      answerGate(sessionId, requestId, answer),
     [answerGate],
   );
-  const handleGateCancel = useCallback((sessionId: string) => cancelGate(sessionId), [cancelGate]);
+  const handleGateCancel = useCallback(
+    (sessionId: string, requestId: string) => cancelGate(sessionId, requestId),
+    [cancelGate],
+  );
 
   return {
     gates,
@@ -38,6 +47,7 @@ export function useGate() {
     handleGateDeny,
     handleGateAnswer,
     handleGateCancel,
+    dismissConfirmGates,
     dismissPendingGates,
     resetGates,
     resetResolvedGateCount,

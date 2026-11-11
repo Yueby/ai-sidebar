@@ -19,14 +19,15 @@ import {
 } from 'lucide-react';
 import type { FollowUpSuggestion } from '@/lib/followUpSuggestions';
 import type { QueuedMessage } from '../../store/chatSlice';
-import type { Settings, ReasoningLevel, PickedElement, Skill } from '@/lib/types';
+import type { Settings, ReasoningLevel, PickedElement, Skill, Session } from '@/lib/types';
 import { reasoningLabel } from '@/lib/reasoningLabels';
 import { SLASH_COMMANDS, type SlashCommand } from '@/lib/slashCommands';
 import { listSkills } from '@/lib/skillStore';
-import { markSkillLoaded } from '@/lib/skillRuntime';
 import { useAppStore } from '../../store';
 import type { ContextUsage } from '@/lib/contextTokens';
 import { getModelReasoningLevels, resolveReasoningLevel } from '@/lib/providers';
+import type { SessionApprovalMode } from '@/lib/types';
+import { SessionApprovalControl } from './SessionApprovalControl';
 import { listCandidateTabs, getActiveTabMeta, type RefTab } from '@/lib/pageContext';
 import { Button } from '@/components/ui/button';
 import {
@@ -48,7 +49,7 @@ import { FaviconIcon } from './FaviconIcon';
 import { cn } from '@/lib/utils';
 
 interface ChatInputProps {
-  onSend: (text: string) => void;
+  onSend: (text: string, targetSessionId?: string) => void;
   onStop: () => void;
   isStreaming: boolean;
   /** 消息队列(已按当前会话过滤):繁忙期间排队等待发送的消息 */
@@ -60,6 +61,9 @@ interface ChatInputProps {
   /** 点击跟进建议填入输入框 */
   onSelectFollowUp?: (prompt: string) => void;
   settings: Settings;
+  approvalMode?: SessionApprovalMode;
+  onSetApprovalMode?: (mode: SessionApprovalMode) => Promise<boolean>;
+  sessionId?: string | null;
   onSelectModel: (providerId: string, modelId: string) => void;
   onChangeReasoningLevel: (level: ReasoningLevel) => void;
   /** 被引用的标签页 */
@@ -102,6 +106,49 @@ const sortReasoningLevels = (levels: ReasoningLevel[]): ReasoningLevel[] =>
       (REASONING_DISPLAY_ORDER.indexOf(a) + 1 || 99) - (REASONING_DISPLAY_ORDER.indexOf(b) + 1 || 99),
   );
 
+/**
+ * 执行技能命令分发: 首 await 前捕获 sessionId, 检查技能新鲜度, 校验目标会话存活状态后外发 (R06)。
+ * 纯分发编排，生产与测试共用。
+ */
+export async function dispatchSkillCommand(params: {
+  skillName: string;
+  args: string;
+  disabled?: boolean;
+  getActiveSessionId: () => string | null;
+  getSessions: () => Session[];
+  fetchSkills: () => Promise<Skill[]>;
+  resetToSkillPrefix: () => void;
+  onSend: (text: string, targetSessionId?: string) => void;
+}): Promise<boolean> {
+  if (params.disabled) return false;
+  // R06: 首 await 前捕获目标会话 ID
+  const targetSessionId = params.getActiveSessionId();
+  if (!targetSessionId) return false;
+
+  let fresh: Skill | undefined;
+  try {
+    const list = await params.fetchSkills();
+    fresh = list.find(
+      (s) => s.name.toLowerCase() === params.skillName.toLowerCase() && s.enabled,
+    );
+  } catch {
+    fresh = undefined;
+  }
+  if (!fresh) {
+    params.resetToSkillPrefix();
+    return false;
+  }
+  // R06: 若在 await 期间目标会话被删除，放弃发送
+  if (!params.getSessions().some((s) => s.id === targetSessionId)) {
+    return false;
+  }
+
+  const body = `<skill_content name="${fresh.name}">\n${fresh.content}\n</skill_content>`;
+  // R19: 删除提前 markSkillLoaded 调用，统一由 Agent 转录接纳后的权威生效点标记
+  params.onSend(params.args ? `${body}\n\nUser: ${params.args}` : body, targetSessionId);
+  return true;
+}
+
 export function ChatInput({
   onSend,
   onStop,
@@ -111,6 +158,9 @@ export function ChatInput({
   followUpSuggestions,
   onSelectFollowUp,
   settings,
+  approvalMode,
+  onSetApprovalMode,
+  sessionId,
   onSelectModel,
   onChangeReasoningLevel,
   refTabs,
@@ -212,26 +262,16 @@ export function ChatInput({
    */
   const runSkillCommand = useCallback(
     async (skill: Skill, args: string) => {
-      if (disabled) return;
-      let fresh: Skill | undefined;
-      try {
-        fresh = (await listSkills()).find(
-          (s) => s.name.toLowerCase() === skill.name.toLowerCase() && s.enabled,
-        );
-      } catch {
-        fresh = undefined;
-      }
-      if (!fresh) {
-        resetToSkillPrefix();
-        return;
-      }
-      const body = `<skill_content name="${fresh.name}">\n${fresh.content}\n</skill_content>`;
-      // 记入"已载入":正文已经作为用户消息进了转录，模型随后若调 read_skill
-      // 应该得到 already loaded 而不是再注入一份(两条激活路径共用同一份记录)。
-      // 取不到会话 id 就跳过标记 —— 宁可重复一次，也不要在这里报错挡住发送。
-      const activeSessionId = useAppStore.getState().activeSessionId;
-      if (activeSessionId) markSkillLoaded(activeSessionId, fresh.name, fresh.content);
-      onSend(args ? `${body}\n\nUser: ${args}` : body);
+      await dispatchSkillCommand({
+        skillName: skill.name,
+        args,
+        disabled,
+        getActiveSessionId: () => useAppStore.getState().activeSessionId,
+        getSessions: () => useAppStore.getState().sessions,
+        fetchSkills: listSkills,
+        resetToSkillPrefix,
+        onSend,
+      });
     },
     [disabled, onSend, resetToSkillPrefix]
   );
@@ -925,7 +965,17 @@ export function ChatInput({
               </DropdownMenu>
             )}
 
-            {/* 4. Context Ring & Panel */}
+            {/* 4. Approval Mode Control (两档权限审批模式) */}
+            {sessionId && (
+              <SessionApprovalControl
+                sessionId={sessionId}
+                mode={approvalMode ?? 'ask'}
+                onSetMode={onSetApprovalMode ?? (() => Promise.resolve(false))}
+                disabled={disabled}
+              />
+            )}
+
+            {/* 5. Context Ring & Panel */}
             {contextUsage && (
               <ContextPanel
                 usage={contextUsage}

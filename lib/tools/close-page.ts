@@ -8,7 +8,7 @@ import {
   getTabMeta,
   unregisterAgentOpenedTab,
 } from '../pageContext';
-import { requestGate } from '../gate';
+import { requestGate, isGateApproved, gateExecutionSignal, gateDeniedResult } from '../gate';
 
 const CLOSE_PAGE_PARAMS = Type.Object({
   tabId: Type.Number({
@@ -25,15 +25,15 @@ const CLOSE_PAGE_PARAMS = Type.Object({
 export function createClosePageToolDefinition(sessionId?: string): AgentTool<
   typeof CLOSE_PAGE_PARAMS
 > & { risk: ToolRisk } {
-  const gateForRun = (req: Parameters<typeof requestGate>[0]) => requestGate(req, sessionId ?? '');
+  const gateForRun = (req: Parameters<typeof requestGate>[0], signal?: AbortSignal) => requestGate(req, sessionId ?? '', signal);
   return {
     name: 'close_page',
     label: toolLabel('close_page'),
     risk: 'confirm',
     description:
-      'Close a browser tab — use it for cleanup when a working tab is no longer needed. Any tab can be requested, including ones the user opened; every call shows a confirmation card naming the tab, and nothing is closed unless the user approves it. The user may grant this tool for the session, after which further closes run without a card; if a tab should stay open, do not call this tool.',
+      'Close a browser tab — use it for cleanup when a working tab is no longer needed. Any tab can be requested, including ones the user opened; request-confirmation mode shows an approval card naming the tab unless this chat has a temporary grant for this tool. Full-access mode auto-approves closing; if a tab should stay open, do not call this tool.',
     parameters: CLOSE_PAGE_PARAMS,
-    execute: async (toolCallId, args) => {
+    execute: async (toolCallId, args, signal) => {
       const tabId = args?.tabId;
       if (typeof tabId !== 'number' || !Number.isFinite(tabId)) {
         return {
@@ -55,14 +55,18 @@ export function createClosePageToolDefinition(sessionId?: string): AgentTool<
         // (按 tab 授权对“关页”无意义——同一个 tab 很少被关两次);面板关闭即失效
         grantable: true,
         grantScope: 'close_page@*',
-      });
-      if (!(approved.kind === 'confirm' && approved.approved)) {
-        return {
-          content: [{ type: 'text', text: 'User denied permission to run this tool.' }],
-          details: { denied: true, tabId },
-        };
+      }, signal);
+      if (!isGateApproved(approved)) {
+        return gateDeniedResult(approved, { tabId });
       }
 
+      // 副作用前最后一道闸:审批后用户点停止/切换模式会中止 ticket signal,此时绝不能再关页。
+      if (gateExecutionSignal(approved)?.aborted) {
+        return {
+          content: [{ type: 'text', text: `Tab close cancelled: approval revoked or run stopped. Tab #${tabId} was not closed.` }],
+          details: { cancelled: true, tabId },
+        };
+      }
       try {
         const ok = await closeTab(tabId);
         if (!ok) {

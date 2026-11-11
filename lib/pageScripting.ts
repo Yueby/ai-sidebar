@@ -106,7 +106,9 @@ export async function executePageScript(
   tabId: number,
   code: string,
   world: PageScriptWorld,
+  signal?: AbortSignal,
 ): Promise<PageScriptResult> {
+  if (signal?.aborted) return { ok: false, error: 'Script execution cancelled: approval was revoked or the run stopped.' };
   const userScripts = getUserScripts();
   if (userScripts) {
     try {

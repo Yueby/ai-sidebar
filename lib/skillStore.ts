@@ -101,6 +101,7 @@ export interface SaveSkillInput {
 /** 保存(按名字 upsert):内置技能不可被覆盖(它随代码升级,改写会被冲掉) */
 export async function saveSkill(
   input: SaveSkillInput,
+  signal?: AbortSignal,
 ): Promise<
   | { ok: true; skill: Skill; renamedFrom?: string; bodyTruncated?: boolean }
   | { ok: false; error: string }
@@ -168,6 +169,8 @@ export async function saveSkill(
     if (input.disableModelInvocation === true) skill.disableModelInvocation = true;
     else if (input.disableModelInvocation === false) delete skill.disableModelInvocation;
     const next = current ? existing.map((s) => (s.id === current.id ? skill : s)) : [...existing, skill];
+    // Approval may be revoked while waiting for the write queue or storage read.
+    if (signal?.aborted) return { ok: false, error: 'Skill save cancelled: approval was revoked or the run stopped.' };
     const wrote = await writeSkills(next);
     if (!wrote.ok) return { ok: false, error: wrote.error };
     return {

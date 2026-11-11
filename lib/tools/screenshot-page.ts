@@ -6,7 +6,7 @@ import { toolLabel } from '../toolLabels';
 import { type ToolRisk } from '../types';
 import { getActiveTabMeta, getTabMeta, performPageAction, type RefTab } from '../pageContext';
 import { capturePathFor, captureTabViaCdpForModel, captureVisibleForModel } from '../imageFetch';
-import { requestGate } from '../gate';
+import { requestGate, isGateApproved, gateExecutionSignal, gateDeniedResult } from '../gate';
 
 const SCREENSHOT_PAGE_PARAMS = Type.Object({
   tabId: Type.Optional(
@@ -26,16 +26,16 @@ export function createScreenshotPageToolDefinition(
   refTabs: RefTab[],
   sessionId?: string,
 ): AgentTool<typeof SCREENSHOT_PAGE_PARAMS> & { risk: ToolRisk } {
-  const gateForRun = (req: Parameters<typeof requestGate>[0]) => requestGate(req, sessionId ?? '');
+  const gateForRun = (req: Parameters<typeof requestGate>[0], signal?: AbortSignal) => requestGate(req, sessionId ?? '', signal);
   const refTabsById = new Map(refTabs.map((t) => [t.id, t]));
   return {
     name: 'screenshot_page',
     label: toolLabel('screenshot_page'),
     risk: 'confirm',
     description:
-      'Capture the visible viewport of a browser tab and attach it as an image — use it for visual feedback: checking how a page looks, layouts and styles the user refers to, or verifying the visual result of a previous action. Background tabs are captured via CDP without stealing the user\'s focus; if the debugger is unavailable the extension falls back to activating the tab first. Captures the viewport only, not the full scrollable page. Every call requires explicit user approval via a confirmation card unless the user granted this session for this tool and tab.',
+      'Capture the visible viewport of a browser tab and attach it as an image — use it for visual feedback: checking how a page looks, layouts and styles the user refers to, or verifying the visual result of a previous action. Background tabs are captured via CDP without stealing the user\'s focus; if the debugger is unavailable the extension falls back to activating the tab first. Captures the viewport only, not the full scrollable page. In request-confirmation mode, each call requires an approval card unless this chat has a temporary grant for the tool and tab. Full-access mode auto-approves this operation.',
     parameters: SCREENSHOT_PAGE_PARAMS,
-    execute: async (toolCallId, args) => {
+    execute: async (toolCallId, args, signal) => {
       const rawTabId = args?.tabId;
       let tabId: number;
       if (rawTabId === undefined) {
@@ -90,36 +90,35 @@ export function createScreenshotPageToolDefinition(
         toolCallId,
         grantable: true,
         grantScope: `screenshot_page@${tabId}`,
-      });
-      if (!(approved.kind === 'confirm' && approved.approved)) {
-        return {
-          content: [{ type: 'text', text: 'User denied permission to run this tool.' }],
-          details: { denied: true, tabId },
-        };
+      }, signal);
+      if (!isGateApproved(approved)) {
+        return gateDeniedResult(approved, { tabId });
       }
 
+      signal = gateExecutionSignal(approved);
       // 批准后再截图。活动 tab 走扩展 API(captureVisibleTab,不经 debugger);后台 tab 优先 CDP 直接截
       // (不抢用户前台);**任一路径失败都换另一条**——限流(2 次/秒)、debugger 被占、后台非活动
       // 都能被另一条路接住,而不是把可恢复的失败直接丢给模型。
       const isActiveTab = (await getActiveTabMeta())?.id === tabId;
+      if (signal?.aborted) return { content: [{ type: 'text', text: 'Screenshot cancelled: approval revoked or run stopped.' }], details: { cancelled: true } };
       const path = capturePathFor(isActiveTab, true);
       let result: Awaited<ReturnType<typeof captureVisibleForModel>>;
       let viaCdp = false;
       if (path === 'visible') {
-        result = await captureVisibleForModel(tabId);
+        result = await captureVisibleForModel(tabId, signal);
       } else {
-        result = await captureTabViaCdpForModel(tabId);
+        result = await captureTabViaCdpForModel(tabId, signal);
         viaCdp = result.ok;
       }
-      if (!result.ok) {
+      if (!result.ok && !signal?.aborted) {
         // 通用兑底:CDP(不抢前台);若仍未拿到且目标本就不是活动 tab,再试“激活后截可见区”
-        const fallback = await captureTabViaCdpForModel(tabId);
+        const fallback = await captureTabViaCdpForModel(tabId, signal);
         if (fallback.ok) {
           result = fallback;
           viaCdp = true;
-        } else if (!isActiveTab) {
+        } else if (!isActiveTab && !signal?.aborted) {
           await browser.tabs.update(tabId, { active: true }).catch(() => {});
-          const activated = await captureVisibleForModel(tabId);
+          const activated = await captureVisibleForModel(tabId, signal);
           if (activated.ok) {
             result = activated;
             viaCdp = false;

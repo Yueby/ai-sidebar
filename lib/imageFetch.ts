@@ -120,8 +120,8 @@ export function capturePathFor(isActiveTab: boolean, cdpAllowed: boolean): 'visi
  * 而“先激活再截”会抢用户前台。失败时返回 ok:false 由调用方降级为激活后截可见区。
  * 编码管线与主路径同源(≤2000²、JPEG 逐级降质、base64 预算)。
  */
-export async function captureTabViaCdpForModel(tabId: number): Promise<CaptureVisibleResult> {
-  const dataUrl = await captureScreenshotViaCdp(tabId);
+export async function captureTabViaCdpForModel(tabId: number, signal?: AbortSignal): Promise<CaptureVisibleResult> {
+  const dataUrl = await captureScreenshotViaCdp(tabId, undefined, signal);
   if (!dataUrl) return { ok: false, reason: 'failed' };
   const bitmap = await decodeToBitmap(dataUrl);
   if (!bitmap) return { ok: false, reason: 'failed' };
@@ -133,9 +133,10 @@ export async function captureTabViaCdpForModel(tabId: number): Promise<CaptureVi
   }
 }
 
-export async function captureVisibleForModel(tabId: number): Promise<CaptureVisibleResult> {
+export async function captureVisibleForModel(tabId: number, signal?: AbortSignal): Promise<CaptureVisibleResult> {
   try {
     const tab = await browser.tabs.get(tabId);
+    if (signal?.aborted) return { ok: false, reason: 'failed', detail: 'Capture cancelled: approval revoked or run stopped.' };
     if (typeof tab.windowId !== 'number' || tab.active !== true) return { ok: false, reason: 'inactive' };
     const shot = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
     const bitmap = await decodeToBitmap(shot);
