@@ -28,7 +28,37 @@ export function markSkillLoaded(sessionId: string, name: string, content: string
   return seen;
 }
 
+/** 只读查询:某会话是否已载入该技能的**当前版本**(不写状态)。 */
+export function isSkillLoaded(sessionId: string, name: string, content: string): boolean {
+  return loadedBySession.get(sessionId || '')?.get(name) === contentFingerprint(content);
+}
+
+/**
+ * 从一段消息文本中提取 <skill_content> 块并标记为已载入。
+ *
+ * **唯一生效点**:桥接层(lib/agent.ts)在消息真正进入 Agent 转录时(message_end)调用 ——
+ * 正文没进转录就不算已载入(排队后被停止清队列、请求失败等都不会留下假 already-loaded),
+ * 也不等整轮请求成功才标。两个激活入口(斜杠命令的 user 消息、read_skill 的 toolResult)
+ * 共用这条路径。
+ */
+export function markSkillsInText(sessionId: string, text: string): void {
+  const re = /<skill_content name="([^"]+)">\n?([\s\S]*?)<\/skill_content>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const name = m[1]!;
+    // 去掉块闭合前的单个换行:与调用方写入正文(不含尾部换行)的指纹保持一致
+    const raw = m[2]!;
+    const body = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
+    markSkillLoaded(sessionId, name, body);
+  }
+}
+
 /** 清掉某会话的记录(转录被替换/截断时调用:旧正文已不在上下文里) */
 export function clearLoadedSkills(sessionId: string): void {
   loadedBySession.delete(sessionId);
+}
+
+/** 清掉全部记录(恢复/导入替换全部会话数据时调用:旧转录全部作废) */
+export function clearAllLoadedSkills(): void {
+  loadedBySession.clear();
 }

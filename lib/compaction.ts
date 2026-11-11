@@ -193,6 +193,10 @@ export function findCutIndex(messages: ChatMessage[], keepRecentTokens = KEEP_RE
  * 被切下的前缀经同模型一次性调用生成六段结构摘要(英文,含 ## Referenced Pages 段)。
  * thinking off(不传 reasoning)、cacheRetention 'none'(一次性请求不写缓存)、可中止;
  * stopReason = length/error 视为失败抛 Error(调用方不落盘)。
+ *
+ * 返回实际切点 cutIndex(= 调用方 messages 数组下标):保留区 = messages.slice(cutIndex)。
+ * 调用方必须用**这个** cut 落盘 firstKeptTimestamp/收集引用,不得按默认预算自行重算
+ * (小窗口模型的 keepRecent 是自适应的,重算会得到不同切点)。
  */
 export async function runCompact(opts: {
   provider: ProviderInstance;
@@ -202,7 +206,7 @@ export async function runCompact(opts: {
   signal?: AbortSignal;
   /** 用户补充的摘要重点 */
   customInstructions?: string;
-}): Promise<{ summaryContent: string; tokensBefore: number; usage?: Usage }> {
+}): Promise<{ summaryContent: string; tokensBefore: number; cutIndex: number; usage?: Usage }> {
   const models = createModels();
   models.setProvider(opts.provider);
   const model = models.getModel(opts.provider.id, opts.modelId);
@@ -274,6 +278,7 @@ export async function runCompact(opts: {
   return {
     summaryContent: contentText(response.content),
     tokensBefore,
+    cutIndex,
     usage: response.usage,
   };
 }

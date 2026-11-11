@@ -3,7 +3,7 @@ import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { toolLabel } from '../toolLabels';
 import type { Skill, ToolRisk } from '../types';
 import { findSkillByName, modelFacingSkills } from '../skillFormat';
-import { markSkillLoaded } from '../skillRuntime';
+import { isSkillLoaded } from '../skillRuntime';
 
 const READ_SKILL_PARAMS = Type.Object({
   name: Type.String({
@@ -76,8 +76,9 @@ export function createReadSkillToolDefinition(
         };
       }
       const sessionKey = sessionId ?? '';
-      // 已载入记录由 lib/skillRuntime 维护(与斜杠命令共用):同一版本 → 只告知,不重复注入正文
-      if (markSkillLoaded(sessionKey, skill.name, skill.content)) {
+      // 已载入记录由 lib/skillRuntime 维护(与斜杠命令共用)。本工具**不写**记录:
+      // 正文只有在 toolResult 真正进入 Agent 转录时由桥接层标记(未进入就不算已载入)。
+      if (isSkillLoaded(sessionKey, skill.name, skill.content)) {
         return {
           content: [
             {

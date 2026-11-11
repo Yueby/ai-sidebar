@@ -1,17 +1,18 @@
 import { useCallback, useRef, useState } from 'react';
-import type { Session, SessionCompaction } from '@/lib/types';
-import { createUserMessage } from '@/lib/storage';
+import type { Session } from '@/lib/types';
 import { saveSession } from '@/lib/sessionStore';
 import { findActiveModel } from '@/lib/providers';
 import { getErrorMessage } from '@/lib/utils';
 import { effectiveMessages } from '@/lib/contextTokens';
-import { findCutIndex, runCompact } from '@/lib/compaction';
+import { runCompact } from '@/lib/compaction';
 import { buildProvider, sessionAgentFor } from '@/lib/agent';
-import { collectPageRefs, renderPageRefsBlock } from '@/lib/pageRefs';
 import { existingRuntime } from '@/lib/sessionRuntime';
+import { assembleCompactedSession } from '@/lib/compactionAssembly';
 import { useAppStore, selectCurrentSession } from '../store';
 import { dropPendingDraftSave } from '../store/sessionSlice';
 import { i18n } from '#i18n';
+
+export { assembleCompactedSession };
 
 /**
  * 上下文压缩域 hook(编排层):isCompacting 状态 + handleCompact(互斥守卫 → runCompact →
@@ -84,29 +85,10 @@ export function useCompact() {
           return false;
         }
 
-        // 摘要 user 消息拼装(调用方职责):<context-summary> 块 + 被压缩范围 page-refs
-        // 并集块 —— 并集让后续轮 collectPageRefs 仍能拿到被截历史的 tab 句柄(read_page 等)
-        const cutIndex = findCutIndex(effective);
-        const refs = collectPageRefs(effective.slice(0, cutIndex));
-        const refsBlock = renderPageRefsBlock(refs);
-        const summaryText = `<context-summary>\n${result.summaryContent}\n</context-summary>${
-          refsBlock ? `\n\n${refsBlock}` : ''
-        }`;
-        const summaryMessage = createUserMessage(summaryText);
-
         // 落盘基于最新内存副本(压缩窗口内用户消息/草稿写入不能被进入时快照回滚)
         const latestSession = useAppStore.getState().sessions.find((s) => s.id === session.id);
         if (!latestSession) return false;
-        const updated: Session = {
-          ...latestSession,
-          messages: [...latestSession.messages, summaryMessage],
-          updatedAt: Date.now(),
-          compaction: {
-            summaryTimestamp: summaryMessage.timestamp,
-            tokensBefore: result.tokensBefore,
-            compactedAt: Date.now(),
-          } satisfies SessionCompaction,
-        };
+        const updated = assembleCompactedSession(latestSession, effective, result);
         useAppStore.getState().setSessions(
           useAppStore.getState().sessions.map((s) => (s.id === session.id ? updated : s))
         );

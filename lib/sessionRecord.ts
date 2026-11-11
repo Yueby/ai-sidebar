@@ -1,5 +1,6 @@
 import { i18n } from '#i18n';
-import type { ChatMessage, Session, SessionCompaction, SessionDraft } from './types';
+import type { ChatMessage, MessageRef, Session, SessionCompaction, SessionDraft } from './types';
+import { findSummaryIndex, parseMessageRefs } from './contextTokens';
 
 /**
  * 会话 JSONL 记录格式(对齐 pi-coding-agent session-format v3,**线性** id/parentId)。
@@ -40,6 +41,7 @@ export interface SessionInfoEntry extends SessionEntryBase {
   name: string;
   /** 用户手动命名(customTitle) */
   custom: boolean;
+  approvalMode?: Session['approvalMode'];
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {
@@ -52,10 +54,18 @@ export interface SessionCompactionEntry extends SessionEntryBase {
   type: 'compaction';
   /** 摘要正文(原压缩摘要 user 消息的 content,含 <context-summary> 块) */
   summary: string;
-  /** 摘要消息的 timestamp(保留旧消费键:effectiveMessages 据此定位) */
+  /** 摘要消息的 timestamp(UI 展示 / 旧记录定位键) */
   summaryTimestamp: number;
+  /** 摘要消息的稳定引用(物理下标;同毫秒普通消息不得被误认为摘要) */
+  summaryRef?: MessageRef;
   /** 保留区首条 message entry 的 id */
   firstKeptEntryId: string;
+  /** 保留区首条消息的 timestamp(摘要追加在转录尾部时,保留区在摘要**之前**;旧记录定位键) */
+  firstKeptTimestamp?: number;
+  /** 本次压缩后的实际 retained 序列(稳定引用;连续压缩时仅靠 firstKeptTimestamp 无法忠实恢复) */
+  retainedRefs?: MessageRef[];
+  /** 旧记录的 retained 序列(timestamp 身份,同毫秒会碰撞;新记录不写) */
+  retainedTimestamps?: number[];
   tokensBefore: number;
   compactedAt: number;
 }
@@ -118,46 +128,91 @@ export function sessionToJsonl(session: Session): string {
     timestamp: iso(session.createdAt),
     name: session.title,
     custom: session.customTitle === true,
+    approvalMode: session.approvalMode === 'full' ? 'full' : 'ask',
   });
   prevId = entries[entries.length - 1]!.id;
 
-  // 消息流:摘要 user 消息(若 compaction 指向它)转为 compaction entry(只转第一条,防同毫秒撞车)
-  let summaryTs = session.compaction?.summaryTimestamp;
-  for (const msg of session.messages) {
-    const isSummaryMessage = summaryTs !== undefined && msg.timestamp === summaryTs && msg.role === 'user';
-    if (isSummaryMessage) {
+  // 消息流:摘要 user 消息(若 compaction 指向它)转为 compaction entry。
+  // 摘要定位用稳定引用(同毫秒的普通消息不得被误认为摘要),旧记录回退 timestamp。
+  const compaction = session.compaction;
+  const summaryIndex = findSummaryIndex(session.messages, compaction);
+  const summaryRef: MessageRef | undefined =
+    summaryIndex >= 0
+      ? {
+          index: summaryIndex,
+          timestamp: (session.messages[summaryIndex] as { timestamp: number }).timestamp,
+          role: 'user',
+        }
+      : undefined;
+  /** 物理消息下标 → 它的 entry id(回填 firstKeptEntryId 用;摘要下标处是 compaction entry) */
+  const entryIdByMessageIndex: (string | undefined)[] = [];
+  for (let i = 0; i < session.messages.length; i += 1) {
+    const msg = session.messages[i]!;
+    if (i === summaryIndex) {
       const content = typeof msg.content === 'string' ? msg.content : '';
-      entries.push({
+      const retainedRefs =
+        compaction?.retainedRefs && compaction.retainedRefs.length > 0
+          ? compaction.retainedRefs
+          : undefined;
+      const entry: SessionCompactionEntry = {
         type: 'compaction',
         id: nextId(),
         parentId: prevId,
         timestamp: iso(msg.timestamp),
         summary: content,
         summaryTimestamp: msg.timestamp,
+        ...(summaryRef ? { summaryRef } : {}),
         firstKeptEntryId: '', // 第二遍回填:指向保留区首条 message entry
-        tokensBefore: session.compaction?.tokensBefore ?? 0,
-        compactedAt: session.compaction?.compactedAt ?? Date.now(),
-      });
-      prevId = entries[entries.length - 1]!.id;
+        ...(typeof compaction?.firstKeptTimestamp === 'number'
+          ? { firstKeptTimestamp: compaction.firstKeptTimestamp }
+          : {}),
+        ...(retainedRefs ? { retainedRefs } : {}),
+        ...(Array.isArray(compaction?.retainedTimestamps) && compaction.retainedTimestamps.length > 0
+          ? { retainedTimestamps: compaction.retainedTimestamps }
+          : {}),
+        tokensBefore: compaction?.tokensBefore ?? 0,
+        compactedAt: compaction?.compactedAt ?? Date.now(),
+      };
+      entries.push(entry);
+      entryIdByMessageIndex[i] = entry.id;
+      prevId = entry.id;
       continue;
     }
     const entry = messageEntry(nextId(), prevId, msg);
     entries.push(entry);
+    entryIdByMessageIndex[i] = entry.id;
     prevId = entry.id;
   }
 
-  // 回填 compaction 的 firstKeptEntryId = 摘要 entry 之后的第一条 message entry
+  // 回填 compaction 的 firstKeptEntryId = 保留区首条 message entry
+  // (保留区由 retainedRefs/firstKeptTimestamp 定位;它在摘要 entry **之前**,故不能用“摘要之后第一条”)
   const compactionEntry = entries.find((e): e is Extract<SessionEntry, { type: 'compaction' }> => e.type === 'compaction');
   if (compactionEntry) {
-    const idx = entries.indexOf(compactionEntry);
-    const kept = entries
-      .slice(idx + 1)
-      .find((e): e is SessionMessageEntry => e.type === 'message');
-    compactionEntry.firstKeptEntryId = kept?.id ?? compactionEntry.id;
+    let keptId = compactionEntry.retainedRefs?.[0]
+      ? entryIdByMessageIndex[compactionEntry.retainedRefs[0].index]
+      : undefined;
+    if (!keptId && typeof compactionEntry.firstKeptTimestamp === 'number') {
+      keptId = entries.find(
+        (e): e is SessionMessageEntry =>
+          e.type === 'message' && Date.parse(e.timestamp) === compactionEntry.firstKeptTimestamp,
+      )?.id;
+    }
+    // 无 retained 键(旧记录/无保留区):保持旧回退 = 摘要之后第一条
+    keptId ??= entries
+      .slice(entries.indexOf(compactionEntry) + 1)
+      .find((e): e is SessionMessageEntry => e.type === 'message')?.id;
+    compactionEntry.firstKeptEntryId = keptId ?? compactionEntry.id;
   }
 
-  // 草稿(非空才落,覆盖式:解析取最后一条)
-  if (session.draft && (session.draft.input || session.draft.refTabs.length > 0 || session.draft.pickedElements.length > 0)) {
+  // 草稿(非空才落,覆盖式:解析取最后一条)。"空但显式关闭网页引用"也必须落盘:
+  // 否则重开面板读回默认(开),用户的关闭动作丢失。
+  if (
+    session.draft &&
+    (session.draft.input ||
+      session.draft.refTabs.length > 0 ||
+      session.draft.pickedElements.length > 0 ||
+      session.draft.pageContextEnabled === false)
+  ) {
     entries.push({
       type: 'custom',
       id: nextId(),
@@ -180,6 +235,7 @@ export interface ParsedSessionRecord {
   updatedAt: number;
   title: string;
   customTitle: boolean;
+  approvalMode: 'ask' | 'full';
   /** 全部 message entries 的消息(线性链;含重建的摘要消息,消费方 effectiveMessages 照常工作) */
   messages: ChatMessage[];
   /** 压缩标记(与 Session.compaction 同形) */
@@ -215,6 +271,7 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
   const messages: ChatMessage[] = [];
   let title = '';
   let customTitle = false;
+  let approvalMode: 'ask' | 'full' = 'ask';
   let draft: SessionDraft | undefined;
   let compaction: ParsedSessionRecord['compaction'] | undefined;
   let lastTs = Date.parse(header.timestamp);
@@ -227,6 +284,7 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
       const info = e as Extract<SessionEntry, { type: 'session_info' }>;
       title = info.name ?? '';
       customTitle = info.custom === true;
+      approvalMode = info.approvalMode === 'full' ? 'full' : 'ask';
     } else if (e.type === 'message') {
       messages.push((e as Extract<SessionEntry, { type: 'message' }>).message);
     } else if (e.type === 'compaction') {
@@ -234,22 +292,39 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
       if (compaction) continue;
       const c = e as Extract<SessionEntry, { type: 'compaction' }>;
       // 重建摘要 user 消息(pi 语义:摘要由 entry 承载;解析时还原,消费方 effectiveMessages 照常工作)
+      let summaryRef: MessageRef | undefined;
       if (typeof c.summary === 'string') {
+        summaryRef = { index: messages.length, timestamp: c.summaryTimestamp, role: 'user' };
         messages.push({
           role: 'user',
           content: c.summary,
           timestamp: c.summaryTimestamp,
         } as ChatMessage);
       }
-      // firstKeptEntryId → 保留区首条消息 timestamp(向后查找;找不到则全量保留)
-      const kept = entries
-        .slice(entries.indexOf(e) + 1)
-        .find((x): x is Extract<SessionEntry, { type: 'message' }> => x.type === 'message' && x.id === c.firstKeptEntryId);
-      const keptTs = kept ? Date.parse(kept.timestamp) : Number.MAX_SAFE_INTEGER;
+      // 保留区定位键:优先显式 firstKeptTimestamp;旧记录只有 firstKeptEntryId 时按其 entry 的 timestamp 反解
+      // (旧记录该 id 指向“摘要之后第一条”,反解出的 ts 位于摘要之后 → effectiveMessages 自然回退旧行为)
+      let firstKeptTimestamp: number | undefined =
+        typeof c.firstKeptTimestamp === 'number' && Number.isFinite(c.firstKeptTimestamp)
+          ? c.firstKeptTimestamp
+          : undefined;
+      if (firstKeptTimestamp === undefined && typeof c.firstKeptEntryId === 'string') {
+        const keptEntry = entries.find((x) => x.id === c.firstKeptEntryId);
+        if (keptEntry) {
+          const keptTs = Date.parse(keptEntry.timestamp);
+          if (!Number.isNaN(keptTs)) firstKeptTimestamp = keptTs;
+        }
+      }
+      const retainedRefs = parseMessageRefs(c.retainedRefs);
       compaction = {
         summaryTimestamp: c.summaryTimestamp,
+        ...(summaryRef ? { summaryRef } : {}),
         tokensBefore: c.tokensBefore,
         compactedAt: c.compactedAt,
+        ...(firstKeptTimestamp !== undefined ? { firstKeptTimestamp } : {}),
+        ...(retainedRefs ? { retainedRefs } : {}),
+        ...(Array.isArray(c.retainedTimestamps)
+          ? { retainedTimestamps: c.retainedTimestamps.filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts)) }
+          : {}),
       };
     } else if (e.type === 'custom' && (e as { customType?: string }).customType === DRAFT_CUSTOM_TYPE) {
       draft = (e as Extract<SessionEntry, { type: 'custom' }>).data as SessionDraft;
@@ -262,6 +337,7 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
     updatedAt: lastTs,
     title: title || i18n.t('sessionTitle.default'),
     customTitle,
+    approvalMode,
     messages,
     compaction,
     draft,

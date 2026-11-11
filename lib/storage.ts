@@ -17,6 +17,7 @@ import type {
 import { REASONING_LEVELS, AUX_THINKING_LEVELS, APPEARANCE_MODES } from './types';
 import { DEFAULT_SETTINGS } from './providers';
 import { renderPageRefsBlock, stripPageRefs } from './pageRefs';
+import { parseMessageRef, parseMessageRefs } from './contextTokens';
 
 export const settingsItem = storage.defineItem<Settings>('local:settings', {
   fallback: DEFAULT_SETTINGS,
@@ -162,14 +163,22 @@ export const EMPTY_USAGE = {
 };
 
 /**
+ * 时间戳合法性:必须是有限数值且在 Date 可表示范围内。
+ * 越界值(如 1e100)通过 number 校验却会让 `new Date(x).toISOString()` 抛 RangeError ——
+ * 恢复备份时那会炸在 IDB 事务中途,旧库已被 clear。入口清洗与写盘前校验都读这一条。
+ */
+export function isSafeTimestamp(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 8.64e15;
+}
+
+/**
  * 消息防御清洗:非法形状丢弃,合法 pi 形状**原样透传**(assistant 的 thinking 块/toolCall/usage、
  * toolResult 的 toolCallId/content 数组等,重建会打平丢失 —— 回放正确性的关键)。
  */
 function sanitizeMessage(v: unknown): ChatMessage | null {
   if (!v || typeof v !== 'object') return null;
   const m = v as Record<string, unknown>;
-  const ts =
-    typeof m.timestamp === 'number' ? m.timestamp : Date.now();
+  const ts = isSafeTimestamp(m.timestamp) ? m.timestamp : Date.now();
   if (m.role === 'user') {
     return {
       role: 'user',
@@ -256,10 +265,21 @@ function sanitizeDraft(v: unknown): SessionDraft | undefined {
 function sanitizeCompaction(v: unknown): SessionCompaction | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const c = v as Record<string, unknown>;
+  // 旧记录(timestamp 身份)的保留区序列:逐项校验;全无效则整字段丢弃(回退物理切片)
+  const retainedTimestamps = Array.isArray(c.retainedTimestamps)
+    ? c.retainedTimestamps.filter((ts): ts is number => isSafeTimestamp(ts))
+    : undefined;
+  const summaryRef = parseMessageRef(c.summaryRef);
+  const retainedRefs = parseMessageRefs(c.retainedRefs);
   return {
     summaryTimestamp: typeof c.summaryTimestamp === 'number' && Number.isFinite(c.summaryTimestamp) ? c.summaryTimestamp : 0,
     tokensBefore: typeof c.tokensBefore === 'number' && Number.isFinite(c.tokensBefore) ? c.tokensBefore : 0,
     compactedAt: typeof c.compactedAt === 'number' && Number.isFinite(c.compactedAt) ? c.compactedAt : 0,
+    ...(summaryRef ? { summaryRef } : {}),
+    // 保留区定位键:缺省(旧记录)= 无保留区语义,effectiveMessages 回退旧行为
+    ...(isSafeTimestamp(c.firstKeptTimestamp) ? { firstKeptTimestamp: c.firstKeptTimestamp } : {}),
+    ...(retainedRefs ? { retainedRefs } : {}),
+    ...(retainedTimestamps && retainedTimestamps.length > 0 ? { retainedTimestamps } : {}),
   };
 }
 
@@ -276,12 +296,14 @@ export function sanitizeSessions(value: unknown): Session[] {
     const draft = sanitizeDraft(s.draft);
     const compaction = sanitizeCompaction(s.compaction);
     const customTitle = s.customTitle === true;
+    const now = Date.now();
     out.push({
       id: s.id,
+      approvalMode: s.approvalMode === 'full' ? 'full' : 'ask',
       title: typeof s.title === 'string' ? s.title : i18n.t('sessionTitle.default'),
       messages,
-      createdAt: typeof s.createdAt === 'number' ? s.createdAt : Date.now(),
-      updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : Date.now(),
+      createdAt: isSafeTimestamp(s.createdAt) ? s.createdAt : now,
+      updatedAt: isSafeTimestamp(s.updatedAt) ? s.updatedAt : now,
       ...(customTitle ? { customTitle: true } : {}),
       ...(draft ? { draft } : {}),
       ...(compaction ? { compaction } : {}),
@@ -296,7 +318,7 @@ export function uid(): string {
 
 export function createSession(title = i18n.t('sessionTitle.default'), draft?: SessionDraft): Session {
   const now = Date.now();
-  return { id: uid(), title, messages: [], createdAt: now, updatedAt: now, ...(draft ? { draft } : {}) };
+  return { id: uid(), title, approvalMode: 'ask', messages: [], createdAt: now, updatedAt: now, ...(draft ? { draft } : {}) };
 }
 
 /**

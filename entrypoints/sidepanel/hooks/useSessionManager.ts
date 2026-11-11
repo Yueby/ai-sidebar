@@ -10,7 +10,12 @@ import { buildProvider } from '@/lib/agent';
 import { disposeSessionAgent } from '@/lib/agent';
 import { disposeRuntime } from '@/lib/sessionRuntime';
 import { useAppStore } from '../store';
-import { flushDraftSaves, dropPendingDraftSave } from '../store/sessionSlice';
+import {
+  flushDraftSaves,
+  dropPendingDraftSave,
+  updatePendingDraftSession,
+  clearSessionModeState,
+} from '../store/sessionSlice';
 
 /** AI 标题生成 System Prompt (Model-facing 英文规范;语言由设置注入) */
 const TITLE_GENERATION_SYSTEM_PROMPT = (language: string) => `You are a concise title generator. Generate a very short title (max 20 characters) for a conversation based on the user's initial messages and assistant's response.
@@ -186,6 +191,7 @@ export function useSessionManager() {
       const next = [...prev];
       next[idx] = updated;
       setSessions(next);
+      updatePendingDraftSession(updated);
       await saveSession(updated);
     },
     [setSessions]
@@ -227,6 +233,7 @@ export function useSessionManager() {
           const next = [...currentList];
           next[targetIdx] = updated;
           setSessions(next);
+          updatePendingDraftSession(updated);
           await saveSession(updated);
         }
       } catch (err) {
@@ -315,7 +322,8 @@ export function useSessionManager() {
   const handleDeleteSession = useCallback(
     async (id: string) => {
       // 被删会话的遗留物按归属清理:其排队条目;其挂起门控(无论是否当前视图)冲销
-      // 被删会话的遗留物按归属清理:运行时实例/Agent 实例/排队条目/挂起门控(无论是否当前视图)
+      // 被删会话的遗留物按归属清理:运行时实例/Agent 实例/排队条目/挂起门控/模式写入票据(无论是否当前视图)
+      clearSessionModeState(id);
       disposeRuntime(id);
       disposeSessionAgent(id);
       useAppStore.getState().removeQueuedMessagesForSession(id);
@@ -349,7 +357,7 @@ export function useSessionManager() {
   );
 
   // 面板卸载(dev HMR/StrictMode)前把未落盘草稿立即写回;生产面板关闭为上下文销毁,此为 dev 数据安全保证
-  useEffect(() => () => flushDraftSaves(), []);
+  useEffect(() => () => { void flushDraftSaves(); }, []);
 
   return {
     handleSelectSession,

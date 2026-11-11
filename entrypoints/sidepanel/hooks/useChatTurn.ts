@@ -15,7 +15,14 @@ import { activeSessionIdItem, createSession, createUserMessage, titleFromText } 
 import { saveSession } from '@/lib/sessionStore';
 import { mergeTranscriptKeepingHistory } from '@/lib/sessionRecord';
 import { findActiveModel, resolveReasoningLevel } from '@/lib/providers';
-import { continueAgentTurn, hasSessionAgent, runAgentTurn, sessionAgentFor } from '@/lib/agent';
+import {
+  continueAgentTurn,
+  hasSessionAgent,
+  runAgentTurn,
+  sessionAgentFor,
+  enqueueSessionFollowUp,
+  clearSessionQueue,
+} from '@/lib/agent';
 import { getErrorMessage } from '@/lib/utils';
 import { i18n } from '#i18n';
 import { effectiveMessages } from '@/lib/contextTokens';
@@ -556,13 +563,17 @@ export function useChatTurn(params: {
             })),
           };
         }
+        // 守卫: 若 await tab meta 期间目标会话已被删除，则放弃入队 (R06)
+        if (!useAppStore.getState().sessions.some((s) => s.id === owner)) {
+          return;
+        }
         const queuedMessage = createUserMessage(trimmed, queuedRefs);
         const queueId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const ownerAgent = sessionAgentFor(owner);
         // 目标会话忙 ⇒ 其 Agent 必已存在(有 run/门控/压缩都源于先前的 turn);
-        // 无实例属异常路径(恢复导入后挂起门控):降级入镜像等待 Agent 重建后由出队器补发,不丢消息
+        // 无实例属异常路径(恢复导入后挂起门控):降级入镜像等待 Agent 重建后由出队器补发,不丢消息 (R15: 同步入镜像供 prepareNextTurn 白名单计算)
         if (ownerAgent) {
-          ownerAgent.followUp(queuedMessage);
+          enqueueSessionFollowUp(owner, queuedMessage);
         }
         store.enqueueMessage({
           id: queueId,
@@ -839,8 +850,8 @@ export function useChatTurn(params: {
     if (!sid) return;
     runtimeFor(sid).abort();
     // Agent.abort() 不清队列:残留的 steering/followUp 会在下一次 run 的初始轮询/停止点
-    // 被注入(陈旧乱序)——停止时一并清空并同步 UI 镜像
-    sessionAgentFor(sid)?.clearAllQueues();
+    // 被注入(陈旧乱序)——停止时一并清空并同步 UI 镜像 (R15)
+    clearSessionQueue(sid);
     useAppStore.getState().removeQueuedMessagesForSession(sid);
     useAppStore.getState().dismissPendingGates(sid);
   }, []);

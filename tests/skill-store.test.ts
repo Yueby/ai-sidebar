@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import type { Skill } from '../lib/types';
 import { deleteSkill, listSkills, saveSkill, setSkillEnabled } from '../lib/skillStore';
 import { createReadSkillToolDefinition } from '../lib/tools/read-skill';
-import { clearLoadedSkills } from '../lib/skillRuntime';
+import { clearLoadedSkills, markSkillsInText } from '../lib/skillRuntime';
 
 const skill = (over: Partial<Skill> = {}): Skill => ({
   id: 's1',
@@ -48,11 +48,24 @@ test('read_skill:同一会话第二次调用不重复注入正文', async () => 
   const skills = [skill({ name: 'once', content: 'UNIQUE-BODY-MARKER' })];
   const tool = createReadSkillToolDefinition(skills, 'sess-dedupe');
   const first = await tool.execute('c1', { name: 'once' });
-  assert.ok(String((first.content as { type: string; text: string }[])[0]?.text).includes('UNIQUE-BODY-MARKER'));
+  const firstText = String((first.content as { type: string; text: string }[])[0]?.text);
+  assert.ok(firstText.includes('UNIQUE-BODY-MARKER'));
+  // 生效点 = 正文进入转录(桥接层 message_end);工具本身不写记录
+  markSkillsInText('sess-dedupe', firstText);
   const second = await tool.execute('c2', { name: 'once' });
   const secondText = String((second.content as { type: string; text: string }[])[0]?.text ?? '');
   assert.ok(!secondText.includes('UNIQUE-BODY-MARKER'), '重复调用不再注入正文');
   assert.ok(secondText.includes('already loaded'));
+});
+
+test('read_skill:正文未进入转录时不得标已载入(排队后停止仍可重读)', async () => {
+  const skills = [skill({ name: 'pending', content: 'PENDING-BODY-MARKER' })];
+  const tool = createReadSkillToolDefinition(skills, 'sess-pending');
+  // 只执行工具、不让结果进转录(模拟排队后被停止):不得留下假 already-loaded
+  await tool.execute('c1', { name: 'pending' });
+  const again = await tool.execute('c2', { name: 'pending' });
+  const text = String((again.content as { type: string; text: string }[])[0]?.text ?? '');
+  assert.ok(text.includes('PENDING-BODY-MARKER'), '未进转录 → 再次调用仍给正文');
 });
 
 test('read_skill:未启用/仅手动唤起的技能不可由模型自行载入', async () => {
@@ -128,7 +141,9 @@ test('read_skill:转录被截断后清掉已载入记录,正文可以再次载�
   const textOf = (res: { content: unknown }) =>
     String((res.content as { type: string; text: string }[])[0]?.text ?? '');
 
-  assert.ok(textOf(await tool.execute('c1', { name: 'reloadable' })).includes('RELOAD-BODY-MARKER'));
+  const firstText = textOf(await tool.execute('c1', { name: 'reloadable' }));
+  assert.ok(firstText.includes('RELOAD-BODY-MARKER'));
+  markSkillsInText('sess-reload', firstText);
   assert.ok(
     !textOf(await tool.execute('c2', { name: 'reloadable' })).includes('RELOAD-BODY-MARKER'),
     '未清之前不重复注入',
@@ -147,7 +162,9 @@ test('read_skill:技能正文被改动后必须重新注入(去重按内容指�
   const before = [skill({ name: 'mutable', content: 'OLD-INSTRUCTIONS' })];
   const t1 = createReadSkillToolDefinition(before, 'sess-fingerprint');
   const first = await t1.execute('c1', { name: 'mutable' });
-  assert.ok(String((first.content as { type: string; text: string }[])[0]?.text).includes('OLD-INSTRUCTIONS'));
+  const firstText = String((first.content as { type: string; text: string }[])[0]?.text);
+  assert.ok(firstText.includes('OLD-INSTRUCTIONS'));
+  markSkillsInText('sess-fingerprint', firstText);
 
   const after = [skill({ name: 'mutable', content: 'NEW-INSTRUCTIONS' })];
   const t2 = createReadSkillToolDefinition(after, 'sess-fingerprint');

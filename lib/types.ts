@@ -220,16 +220,57 @@ export interface SessionDraft {
  * (含 <context-summary> 块 + 被压缩范围 page-refs 并集块,拼装在调用方),
  * effectiveMessages 据此 timestamp 定位摘要并截断其前历史。
  */
+/**
+ * 稳定消息引用:物理转录下标(身份)+ timestamp/role 指纹(防编辑截断后串位)。
+ *
+ * 为什么不能用 timestamp 当身份:Date.now() 无唯一保证 —— 同毫秒的多条消息/工具结果
+ * 是完全合法的,单值索引会把保留区里的 B 重建成 A。下标在追加/尾部截断下都稳定;
+ * timestamp+role 只做一致性校验,下标失效时该引用整体作废(不猜、不复活)。
+ */
+export interface MessageRef {
+  /** 消息在 Session.messages 中的物理下标 */
+  index: number;
+  timestamp: number;
+  role: ChatMessage['role'];
+}
+
 export interface SessionCompaction {
-  /** 摘要所在 user 消息的 timestamp(定位键) */
+  /** 摘要所在 user 消息的 timestamp(UI 展示与旧记录回退定位键) */
   summaryTimestamp: number;
+  /** 摘要消息的稳定引用(新记录写;缺省回退 summaryTimestamp) */
+  summaryRef?: MessageRef;
   /** 压缩前的上下文 token 估算 */
   tokensBefore: number;
   /** 压缩执行时刻 */
   compactedAt: number;
+  /**
+   * 保留区首条消息的 timestamp(压缩切点后的“最近保留区”定位键)。
+   * 摘要追加在转录**尾部**,而保留区消息位于摘要之前 —— 没有这个键时 effectiveMessages
+   * 只能返回 [摘要]+摘要之后,把保留区(最近任务/工具结果/受保护技能正文)整个丢掉。
+   * 缺省(旧记录/未接线)= 无保留区语义,effectiveMessages 回退旧行为。
+   */
+  firstKeptTimestamp?: number;
+  /**
+   * 本次压缩后的**实际 retained 序列**(按逻辑顺序的稳定引用)。
+   *
+   * 为什么必须显式存:摘要非破坏性追加到物理转录尾部,而保留区是上一次有效视图的**后缀**;
+   * 连续压缩时该后缀在物理数组中可能被旧摘要隔断(物理 [m0,m1,m2,S1,S2] 的实际保留区是
+   * [m1,m2],但“firstKeptTimestamp → 新摘要”之间的物理区间会带上已摘要的 S1)。
+   * 仅靠 firstKeptTimestamp 无法忠实恢复。
+   * 缺省(旧记录)= 回退 retainedTimestamps / firstKeptTimestamp 物理切片。
+   */
+  retainedRefs?: MessageRef[];
+  /**
+   * 旧记录(本字段为 timestamp 身份)的保留区序列,只读兼容:
+   * 同毫秒消息会重建成同一条,已由 retainedRefs 取代,新记录不再写。
+   */
+  retainedTimestamps?: number[];
 }
 
+export type SessionApprovalMode = 'ask' | 'full';
 export interface Session {
+  /** Persisted per chat. Missing/invalid legacy values mean ask. */
+  approvalMode?: SessionApprovalMode;
   id: string;
   title: string;
   messages: ChatMessage[];
