@@ -85,6 +85,7 @@ lib/
   pageRefs.ts         # renderPageRefsBlock/parsePageRefs/stripPageRefs/collectPageRefs(纯函数,<page-refs> 块)
   elementLabel.ts     # elementChipLabel/elementListLabel(元素预览 chip label,CJK 视觉宽度加权)
   pageContext.ts      # tab 级读取原语(getActiveTabMeta/getTabMeta/listCandidateTabs/findTabByUrl/extractFromTab/renderPageContext)+ startPickElement/resolveElement(框选/元素解析)+ searchElementsInTab(交互元素清单,search_element 底层)+ performPageAction(页面动作原语 resolve/click/fill/scroll;8s 看门狗+导航守卫)+ snapshotTabs/describeTabChanges(click tab 变化报告)+ buildUnreadableTabError(可行动错误)+ agent 开启注册表(openTab/registerAgentOpenedTab,决策 27)
+  pageVisibility.ts / pageMarkdown.ts / deepQuery.ts / interactiveElements.ts  # 自 content.ts 闭包抽出的 DOM 层:可见性判定(采样缓存)/ 手写 DOM→Markdown 渲染与块截断 / 跨 shadow 选择器查询 / 交互元素枚举(search_element 与 locator 解析的单一来源);content.ts 余下 tree 采集、框选、动作执行器
   fetchPage.ts        # fetch_url 抓取管线:直连 GET + Readability 提取(私有内网拒绝+重定向复检;2MB/12000 上限;错误前缀族)
   webSearch.ts        # websearch 十源适配器(统一 {title,url,snippet})+ isWebSearchConfigured(注册/运行守卫单一来源)
   compaction.ts       # compact_context 压缩管线(runCompact/findCutIndex)
