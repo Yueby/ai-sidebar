@@ -90,7 +90,7 @@ lib/
   compaction.ts       # compact_context 压缩管线(runCompact/findCutIndex)
   pageScripting.ts    # execute_js 注入原语:isUserScriptsAvailable/executePageScript(userScripts.execute 主路线 + scripting MAIN world 兜底,8000 截断)
   imageFetch.ts       # fetchImageForModel/captureCropForModel(≤2000²、JPEG q80 逐级降质、base64 ≤4.5MB)
-  gate.ts             # 工具门控契约:GateRequest(confirm/ask)/setGateHandler/flushPendingGates/requestGate/createGatedTool + 会话级 grant(grantedScopes 短路,工具+tab 粒度,面板生命周期;execute_js 永不可 grant)
+  gate.ts             # 操作审批:Session.approvalMode(ask/full,随会话持久化)+ live policy reader/requestId/撤销票据；临时grant按聊天+工具/目标隔离、关面板失效；ask下execute_js/save_skill逐次确认且不grant，full自动批准全部confirm；ask_user仍需回答
   tools/              # 工具注册表(pi 一工具一文件 + 集合函数模式):registry.ts = 唯一组装点 getTools(GetToolsOptions{refTabs,pickedElements,canUseImage,onCompactContext,webSearch,dynamicTabs},组装序 utility→web→read→discovery→action→fetch→gated);read-page/read-element/search-element/search-page/click-element/fill-element/scroll-page/screenshot-page/open-page/activate-page/close-page/page-action-shared/fetch-url/web-search/compact-context/execute-js/read-time/ask-user 各导出 createXxxToolDefinition;time.ts = 本地时间助手
   quickPrompts.ts     # 新会话动态快捷指令:FALLBACK_PROMPTS/isPromptWorthyUrl/generateQuickPrompts(辅助模型,失败 throw 由 hook 回退)
   sessionExport.ts    # 会话导出 Markdown:buildSessionMarkdown/downloadSessionMarkdown(思考/工具折叠,consumed 去重)

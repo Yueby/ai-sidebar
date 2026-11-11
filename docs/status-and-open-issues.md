@@ -47,10 +47,11 @@
 | `read_page mode=tree` 名价成组 | ✅ 已验证 | 模型自述"顺序是 `img(封面) → link(游戏名) → text(价格)`,三组依次排列,数量一一对应,没有错配" |
 | 树输出 `#id` 句柄 | ✅ 已验证 | 树里出现 `#deals-title`/`#shadow-text` 等 28 处,模型照抄 `#shadow-text` 一次命中 |
 | role+name 穿透开放 shadow root | ✅ 已验证 | 模型结论"role+name 能穿透 open shadow root,selector 之前全败,而 role+name 一次读到" |
-| `read_element` 双轨寻址 | ✅ 已验证 | `region "今日特惠"` 命中;`selector: "#shadow-host p"` 返回 `<p id="shadow-text">…ZEBRA-SHADOW-1</p>` |
+| `read_element` 双轨寻址 | ✅ 已验证(2026-09 复检修正) | `selector: "#shadow-host p"` 返回 `<p id="shadow-text">…ZEBRA-SHADOW-1</p>`;role+name 走**动作同形枚举**,只寻址 search_element 列出的交互元素 —— 树里的非交互节点(heading/region/paragraph)不可用 role+name 读取。旧记录称 `region "今日特惠"` 命中,与 `isInteractiveCandidate`(region 不在交互白名单)不符,已作废;此类节点改用 `#id`/selector 或 read_page text |
 | `search_element` 值/状态/链接去向 | ✅ 已验证 | 出现 `= "prefilled@example.com"`、`[checked]`、`[unchecked]`、`[disabled]`、`→ ./child.html` |
 | iframe:同源可读 + 跨源被明说 | ✅ 已验证 | 同源读到 `TIGER-CHILD-9`;跨源以说明节点报出并建议 `open_page` |
 | 树不泄漏 script/style 源码 | ✅ 已修(代码级) | 曾泄漏(`<script>` 被当无角色叶子),现排除非内容标签与不可见元素 |
+| 并列语义区域(列表 + 详情)抽取 | 已实施,待浏览器回归 | `selectRoots` 取全部最外层可见 `article/main/[role=main]`,多根时使用多根提取;隐藏根被过滤。fixture: `fixtures/page-read/multi-main.html`。自动化仅验证根选择逻辑,尚未实际运行 fixture;同一 main 内无独立语义根的详情、历史 Gmail 漏读原因仍需浏览器核实 |
 
 ## 自动化测试
 
@@ -58,6 +59,8 @@
 npx tsx --test "tests/*.test.ts"
 ```
 
-覆盖:会话 JSONL 记录往返/幂等/坏行容错(`session-store`)、转录单调守卫(`agent-transcript`)、Agent 队列(`agent-queue`)、运行时投影(`session-runtime`)、store 并发与队列(`store-concurrency`/`store-queue`)、工具注册面与工具助手(`tool-registry`/`tool-helpers`)、同步 bundle(`sync-bundle`)、可访问性树序列化(`a11y-tree`)、**网页引用决策纯逻辑(`ref-groups`)**。
+覆盖:会话 JSONL 记录往返/幂等/坏行容错(`session-store`)、转录单调守卫(`agent-transcript`)、Agent 队列(`agent-queue`)、运行时投影(`session-runtime`)、store 并发与队列(`store-concurrency`/`store-queue`)、工具注册面与工具助手(`tool-registry`/`tool-helpers`)、同步 bundle(`sync-bundle`)、可访问性树序列化(`a11y-tree`)、**网页引用决策纯逻辑(`ref-groups`)**、**动作后反馈/值回读(`action-feedback`)**、**抽取根选择(`content-roots`)**、**工具参数契约(`tool-args`:read_element 动作同形 locator / search_element query 归一)**、**行内 Markdown(`inline-markdown`)**、**单 main 回退决策(`extraction-choice`)**、**批量序列化/预算(`element-batch`)**、**read_element 新接口(`read-element-batch`)**。
+
+**content 真实读取路径回归(`content-read-paths`)**:用 `tests/helpers/content-harness.ts` 在 node 里加载真实 `entrypoints/content.ts` 的 `main()` 并捕获 onMessage listener,以 linkedom(经 wxt transitive 依赖链解析,不新增依赖)提供真实 DOM,驱动 read_element / read_page 的实际渲染与预算路径。**局限**:linkedom 不实现浏览器布局/计算样式,harness 对 `getComputedStyle` 做了 mock —— 这是真实 DOM 树 + 真实 content 代码接线验证,**不是 Chrome 实测**;浏览器端仍以 `docs/regression.md` 的 B 组 fixture 为准。
 
 引用/会话这块的规则此后由 `lib/refGroups.ts`(纯函数)+ `ref-groups` 测试钉住:新增规则请优先写成纯函数并补测试,不要在 hook 的 effect/async 里就地判断——历史上一连多轮缺陷都出在那里。
