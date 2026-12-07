@@ -6,6 +6,8 @@ import type {
   AppearanceMode,
   AuxThinkingLevel,
   ChatMessage,
+  DraftFile,
+  DraftImage,
   PageRefs,
   PickedElement,
   Session,
@@ -14,9 +16,10 @@ import type {
   Settings,
   UserRule,
 } from './types';
-import { REASONING_LEVELS, AUX_THINKING_LEVELS, APPEARANCE_MODES } from './types';
+import { REASONING_LEVELS, AUX_THINKING_LEVELS, APPEARANCE_MODES, MAX_DRAFT_IMAGES, MAX_DRAFT_FILES } from './types';
 import { DEFAULT_SETTINGS } from './providers';
 import { renderPageRefsBlock, stripPageRefs } from './pageRefs';
+import { renderAttachedFilesBlock, stripAttachedFiles, summarizeInlineMarkers, type AttachedFileMeta } from './attachments';
 import { parseMessageRef, parseMessageRefs } from './contextTokens';
 
 export const settingsItem = storage.defineItem<Settings>('local:settings', {
@@ -175,14 +178,31 @@ export function isSafeTimestamp(v: unknown): v is number {
  * 消息防御清洗:非法形状丢弃,合法 pi 形状**原样透传**(assistant 的 thinking 块/toolCall/usage、
  * toolResult 的 toolCallId/content 数组等,重建会打平丢失 —— 回放正确性的关键)。
  */
+function isImagePayload(value: unknown): value is Pick<DraftImage, 'data' | 'mimeType'> {
+  if (!value || typeof value !== 'object') return false;
+  const { data, mimeType } = value as Record<string, unknown>;
+  return typeof data === 'string' && data.trim().length > 0 &&
+    typeof mimeType === 'string' && mimeType.startsWith('image/');
+}
+
 function sanitizeMessage(v: unknown): ChatMessage | null {
   if (!v || typeof v !== 'object') return null;
   const m = v as Record<string, unknown>;
   const ts = isSafeTimestamp(m.timestamp) ? m.timestamp : Date.now();
   if (m.role === 'user') {
+    let content: UserMessage['content'] = '';
+    if (typeof m.content === 'string') {
+      content = m.content;
+    } else if (Array.isArray(m.content)) {
+      content = m.content.filter((block) => {
+        if (!block || typeof block !== 'object') return false;
+        if (block.type === 'text') return typeof block.text === 'string';
+        return block.type === 'image' && isImagePayload(block);
+      });
+    }
     return {
       role: 'user',
-      content: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? (m.content as UserMessage['content']) : '',
+      content,
       timestamp: ts,
     };
   }
@@ -249,10 +269,37 @@ function sanitizeDraft(v: unknown): SessionDraft | undefined {
         }];
       })
     : [];
+  const images: DraftImage[] = [];
+  if (Array.isArray(d.images)) {
+    for (const item of d.images) {
+      if (!isImagePayload(item)) continue;
+      const { id, name } = item as Partial<DraftImage>;
+      if (typeof id !== 'string' || !id.trim()) continue;
+      images.push({ id, data: item.data, mimeType: item.mimeType, ...(typeof name === 'string' ? { name } : {}) });
+      if (images.length === MAX_DRAFT_IMAGES) break;
+    }
+  }
+  const files: DraftFile[] = [];
+  if (Array.isArray(d.files)) {
+    for (const item of d.files) {
+      if (!item || typeof item !== 'object') continue;
+      const { id, name, mimeType, size, content, truncated } = item as Partial<DraftFile>;
+      if (typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !name.trim() ||
+          typeof content !== 'string' || typeof size !== 'number' || !Number.isFinite(size) || size < 0) continue;
+      files.push({
+        id, name, size, content,
+        mimeType: typeof mimeType === 'string' ? mimeType : 'text/plain',
+        ...(truncated === true ? { truncated } : {}),
+      });
+      if (files.length === MAX_DRAFT_FILES) break;
+    }
+  }
   return {
     input: typeof d.input === 'string' ? d.input : '',
     refTabs,
     pickedElements,
+    ...(images.length > 0 ? { images } : {}),
+    ...(files.length > 0 ? { files } : {}),
     // 仅显式 false 落盘:缺省(开)不写字段,避免历史草稿被无意义扩写
     ...(d.pageContextEnabled === false ? { pageContextEnabled: false } : {}),
   };
@@ -322,16 +369,30 @@ export function createSession(title = i18n.t('sessionTitle.default'), draft?: Se
 }
 
 /**
- * 唯一序列化点:引用以 <page-refs> 块内嵌进 content 字符串(无引用则消息与朴素文本逐字节一致)。
- * content 一旦生成就永不改变,LLM 与 UI 是同一份字符串的两个消费者。
+ * 引用以 <page-refs> 块追加到正文。有图片时正文和图片分别存为 pi 消息块。
  */
-export function createUserMessage(text: string, refs?: PageRefs): UserMessage {
-  const hasRefs = !!refs && (refs.tabs.length > 0 || refs.elements.length > 0);
-  return {
-    role: 'user',
-    content: hasRefs ? text + renderPageRefsBlock(refs!) : text,
-    timestamp: Date.now(),
-  };
+export function createUserMessage(
+  text: string,
+  refs?: PageRefs,
+  images?: readonly Pick<DraftImage, 'data' | 'mimeType'>[],
+  files?: readonly AttachedFileMeta[],
+): UserMessage {
+  const textWithBlocks = text +
+    (files?.length ? renderAttachedFilesBlock(files) : '') +
+    (refs && (refs.tabs.length > 0 || refs.elements.length > 0) ? renderPageRefsBlock(refs) : '');
+  if (!images?.length) return { role: 'user', content: textWithBlocks, timestamp: Date.now() };
+
+  const content: Exclude<UserMessage['content'], string> = [];
+  if (textWithBlocks) content.push({ type: 'text', text: textWithBlocks });
+  for (const { data, mimeType } of images) content.push({ type: 'image', data, mimeType });
+  return { role: 'user', content, timestamp: Date.now() };
+}
+
+export function userMessageImages(m: ChatMessage): Array<Pick<DraftImage, 'data' | 'mimeType'>> {
+  if (m.role !== 'user' || typeof m.content === 'string') return [];
+  return m.content.flatMap((block) => block.type === 'image'
+    ? [{ data: block.data, mimeType: block.mimeType }]
+    : []);
 }
 
 /** 提取消息的纯文本(标题生成/UI 兜底渲染用),不包含 thinking 与 toolCall 块;user 消息剥离 <page-refs> 块 */
@@ -342,13 +403,13 @@ export function messageText(m: ChatMessage): string {
       .map((b) => b.text)
       .join('');
   if (m.role === 'user') {
-    return stripPageRefs(typeof m.content === 'string' ? m.content : join(m.content));
+    return stripAttachedFiles(stripPageRefs(typeof m.content === 'string' ? m.content : join(m.content)));
   }
   return join(m.content);
 }
 
 /** 用首条用户消息生成会话标题(截断到 24 字符) */
 export function titleFromText(text: string): string {
-  const first = text.trim().split('\n')[0]?.trim() ?? '';
+  const first = summarizeInlineMarkers(text).trim().split('\n')[0]?.trim() ?? '';
   return first.length > 24 ? `${first.slice(0, 24)}…` : first || i18n.t('sessionTitle.default');
 }

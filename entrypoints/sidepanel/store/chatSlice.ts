@@ -1,4 +1,4 @@
-import type { ChatMessage, PickedElement } from '@/lib/types';
+import type { ChatMessage, DraftFile, DraftImage, PickedElement } from '@/lib/types';
 import type { RefTab } from '@/lib/pageContext';
 
 /**
@@ -29,6 +29,8 @@ export interface QueuedMessage {
   /** 兑底路径(Agent 不存在的理论情形)携带的 refs 快照 */
   refTabs?: RefTab[];
   pickedElements?: PickedElement[];
+  images?: DraftImage[];
+  files?: DraftFile[];
 }
 
 export interface ChatSlice {

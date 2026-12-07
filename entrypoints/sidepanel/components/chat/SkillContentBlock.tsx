@@ -1,7 +1,7 @@
 import React, { useState, type ReactNode } from 'react';
 import { i18n } from '#i18n';
 import type { RefElementMeta } from '@/lib/types';
-import { renderMarkersInText } from './elementMarkerText';
+import { renderMarkersInText, type RenderMarkersOptions } from './elementMarkerText';
 import { Sparkles, ChevronDown, ChevronRight, Copy, Check } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
@@ -131,6 +131,7 @@ export function renderUserContentWithSkills(
   text: string,
   elementById?: Map<number, RefElementMeta> | null,
   tabUrlById?: Map<number, string>,
+  markerOptions?: RenderMarkersOptions,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   const segments = splitCodeFences(text);
@@ -139,7 +140,7 @@ export function renderUserContentWithSkills(
     // 分段是按 '\n' 切的,拼回去要补上分隔符(原文逐字不变)
     if (index > 0) parts.push('\n');
     if (segment.code) {
-      parts.push(...renderMarkersInText(segment.text, elementById, tabUrlById));
+      parts.push(...renderMarkersInText(segment.text, elementById, tabUrlById, markerOptions));
       return;
     }
     const regex = /<skill_content\s+name="([^"]*)">([\s\S]*)<\/skill_content>/g;
@@ -148,7 +149,12 @@ export function renderUserContentWithSkills(
     while ((match = regex.exec(segment.text)) !== null) {
       if (match.index > lastIndex) {
         parts.push(
-          ...renderMarkersInText(segment.text.slice(lastIndex, match.index), elementById, tabUrlById),
+          ...renderMarkersInText(
+            segment.text.slice(lastIndex, match.index),
+            elementById,
+            tabUrlById,
+            markerOptions,
+          ),
         );
       }
       parts.push(
@@ -161,7 +167,9 @@ export function renderUserContentWithSkills(
       lastIndex = regex.lastIndex;
     }
     if (lastIndex < segment.text.length) {
-      parts.push(...renderMarkersInText(segment.text.slice(lastIndex), elementById, tabUrlById));
+      parts.push(
+        ...renderMarkersInText(segment.text.slice(lastIndex), elementById, tabUrlById, markerOptions),
+      );
     }
   });
 

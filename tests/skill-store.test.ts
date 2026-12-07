@@ -15,7 +15,7 @@ import './helpers/browser-stub';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Skill } from '../lib/types';
-import { deleteSkill, listSkills, saveSkill, setSkillEnabled } from '../lib/skillStore';
+import { deleteSkill, listSkills, replaceAllSkills, saveSkill, setSkillEnabled } from '../lib/skillStore';
 import { createReadSkillToolDefinition } from '../lib/tools/read-skill';
 import { clearLoadedSkills, markSkillsInText } from '../lib/skillRuntime';
 
@@ -28,6 +28,45 @@ const skill = (over: Partial<Skill> = {}): Skill => ({
   enabled: true,
   createdAt: 1,
   ...over,
+});
+
+test('replaceAllSkills sanitizes entries and refreshes builtin bodies while preserving enabled flags', async () => {
+  const builtins = (await listSkills()).filter((entry) => entry.source === 'builtin');
+  const builtin = builtins[0];
+  assert.ok(builtin);
+  const memory = skill({ id: 'memory-notes', name: 'memory-notes' });
+  const github = skill({ id: 'gh', name: 'imported', source: 'github', disableModelInvocation: true });
+  const replaced = await replaceAllSkills([
+    null,
+    skill({ name: 'invalid', content: ' ' }),
+    { ...builtin, enabled: false, description: 'Stale description', content: 'Stale body' },
+    memory,
+    skill({ id: 'duplicate', name: 'MEMORY-NOTES' }),
+    github,
+  ]);
+  assert.ok(replaced.ok);
+  const restored = await listSkills();
+  assert.deepEqual(restored, replaced.skills);
+  assert.deepEqual(restored.find((entry) => entry.id === builtin.id), { ...builtin, enabled: false });
+  assert.deepEqual(restored.filter((entry) => entry.source !== 'builtin'), [memory, github]);
+  assert.deepEqual(
+    restored.filter((entry) => entry.source === 'builtin').map((entry) => entry.id),
+    builtins.map((entry) => entry.id),
+  );
+});
+
+test('replaceAllSkills is ordered with concurrent saves', async () => {
+  const restored = skill({ name: 'restored' });
+  const [before, replacement, after] = await Promise.all([
+    saveSkill({ name: 'before-restore', description: 'Before', content: 'Old body' }),
+    replaceAllSkills([restored]),
+    saveSkill({ name: 'after-restore', description: 'After', content: 'New body' }),
+  ]);
+  assert.ok(before.ok && replacement.ok && after.ok);
+  assert.deepEqual(
+    (await listSkills()).filter((entry) => entry.source !== 'builtin'),
+    [restored, after.skill],
+  );
 });
 
 test('read_skill:返回 <skill_content> 包裹的正文,未知名字给可行动错误', async () => {

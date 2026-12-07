@@ -154,6 +154,20 @@ export async function captureVisibleForModel(tabId: number, signal?: AbortSignal
   }
 }
 
+export async function encodeBlobForModel(blob: Blob): Promise<ModelImage | null> {
+  if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) return null;
+  try {
+    const bitmap = await createImageBitmap(blob);
+    try {
+      return encodeWithinBudget(bitmap);
+    } finally {
+      bitmap.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchImageForModel(src: string): Promise<ModelImage | null> {
   if (!/^(https?|data):/i.test(src)) return null;
   const bitmap = await decodeToBitmap(src);

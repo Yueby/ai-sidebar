@@ -3,7 +3,7 @@
  *
  * 从 entrypoints/content.ts 的 main() 闭包抽出:无闭包状态,只依赖全局 `document`。
  */
-import { splitSelectorSegments } from './domSelector';
+import { parseSelectorSteps, splitSelectorGroups, type SelectorStep } from './domSelector';
 import { parentAcrossShadow } from './pageVisibility';
 
 /** 收集一个子树内所有元素,含其后代的开放 shadow root(选择器匹配要跨边界) */
@@ -88,36 +88,50 @@ export function querySelectorAllDeep(selector: string): Element[] {
   return out;
 }
 
-/** 分段跨 shadow 下潜(多匹配路径);中间轮去冗余 scope,工作量有界;最后一段是结果,只按身份去重 */
-function groupDescendDeep(selector: string): Element[] {
-  const segments = splitSelectorSegments(selector);
-  if (segments.length < 2) {
-    // 单段:可能是 shadow 内部的元素
-    try {
-      return queryWithin(document, selector);
-    } catch {
-      return []; // 非法 selector:已回退空结果
+function matchStep(scope: ParentNode, { combinator, selector }: SelectorStep): Element[] {
+  switch (combinator) {
+    case '>': {
+      const ownRoot = (scope as Element).shadowRoot;
+      const children = ownRoot ? [...scope.children, ...ownRoot.children] : [...scope.children];
+      return children.filter((el) => el.matches(selector));
     }
-  }
-  let scopes: ParentNode[] = [document];
-  let matched: Element[] = [];
-  for (let i = 0; i < segments.length; i += 1) {
-    const segment = segments[i]!;
-    matched = [];
-    for (const scope of scopes) {
-      try {
-        matched.push(...queryWithin(scope, segment));
-      } catch {
-        return [];
+    case '+': {
+      const sibling = (scope as Element).nextElementSibling;
+      return sibling?.matches(selector) ? [sibling] : [];
+    }
+    case '~': {
+      const matched: Element[] = [];
+      for (let sibling = (scope as Element).nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+        if (sibling.matches(selector)) matched.push(sibling);
       }
+      return matched;
     }
-    if (matched.length === 0) return [];
-    // 中间段的 matched 只是下一轮的扫描范围 → 可裁掉被祖先 scope 覆盖的重复子树;
-    // 最后一段是**结果本身** → 只按身份去重:外层 `.item` 内嵌内层 `.item` 两项都要,
-    // 祖先裁剪会把合法的嵌套匹配删掉(shadow 内原生 querySelectorAll 无法补回)。
-    matched =
-      i === segments.length - 1 ? Array.from(new Set(matched)) : uniqueTopScopes(matched);
-    scopes = matched;
+    default:
+      return queryWithin(scope, selector);
   }
-  return matched;
+}
+
+/** 仅后代组合器可裁掉被祖先覆盖的 scope,其它组合器需要保留全部起点。 */
+function groupDescendDeep(selector: string): Element[] {
+  const results = new Set<Element>();
+  try {
+    for (const group of splitSelectorGroups(selector)) {
+      const steps = parseSelectorSteps(group);
+      const [first, ...rest] = steps;
+      if (!first) continue;
+      let matched = queryWithin(document, first.selector);
+      for (const step of rest) {
+        if (matched.length === 0) break;
+        const scopes = step.combinator === ' ' ? uniqueTopScopes(matched) : new Set(matched);
+        matched = [];
+        for (const scope of scopes) {
+          for (const el of matchStep(scope, step)) matched.push(el);
+        }
+      }
+      for (const el of matched) results.add(el);
+    }
+  } catch {
+    return [];
+  }
+  return [...results];
 }

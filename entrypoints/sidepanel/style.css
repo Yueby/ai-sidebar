@@ -213,19 +213,31 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 160px;
+  max-width: 168px;
   margin: 0 2px;
   padding: 1px 6px;
   border-radius: 6px;
-  border: 1px solid color-mix(in oklch, var(--border) 60%, transparent);
+  border: 1px solid color-mix(in oklch, var(--border) 65%, transparent);
   background: var(--accent);
   color: var(--accent-foreground);
   font-size: 11px;
   line-height: 16px;
   font-weight: 500;
-  vertical-align: baseline;
+  vertical-align: -2px;
   user-select: none;
   text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.element-chip-interactive {
+  cursor: pointer;
+}
+.element-chip-interactive:hover {
+  background: color-mix(in oklch, var(--accent) 82%, var(--foreground) 8%);
+  border-color: color-mix(in oklch, var(--foreground) 22%, var(--border));
+}
+.element-chip-interactive:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
 }
 .element-chip-label {
   min-width: 0;

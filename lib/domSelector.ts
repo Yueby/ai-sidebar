@@ -7,51 +7,94 @@
  * 两段都匹配不到,于是"影子树内的这类选择器永远读不到"(光 DOM 有回退路径,故只在影子里暴露)。
  */
 
-/**
- * 按后代组合器(空白)切分选择器;**引号内、方括号/圆括号内**的空白不切。
- * 反斜杠转义(`\"`)按 CSS 规则跳过下一个字符,不误判引号状态。
- */
-export function splitSelectorSegments(selector: string): string[] {
-  const out: string[] = [];
-  let buf = '';
+export type SelectorCombinator = ' ' | '>' | '+' | '~';
+
+export interface SelectorStep {
+  combinator: SelectorCombinator | null;
+  selector: string;
+}
+
+/** 组合器和分组逗号只在引号、方括号和圆括号之外生效。 */
+function* topLevelCharacters(selector: string): Generator<[number, string]> {
   let quote: string | null = null;
   let depth = 0;
   for (let i = 0; i < selector.length; i += 1) {
     const ch = selector[i]!;
+    if (ch === '\\') {
+      const escape = /^[\da-f]{1,6}(?:\r\n|[\t\n\f\r ])?/i.exec(selector.slice(i + 1));
+      i += escape?.[0].length ?? 1;
+      continue;
+    }
     if (quote) {
-      buf += ch;
-      if (ch === '\\' && i + 1 < selector.length) {
-        buf += selector[i + 1]!;
-        i += 1;
-      } else if (ch === quote) {
-        quote = null;
-      }
+      if (ch === quote) quote = null;
       continue;
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      buf += ch;
       continue;
     }
     if (ch === '[' || ch === '(') {
       depth += 1;
-      buf += ch;
       continue;
     }
     if (ch === ']' || ch === ')') {
       depth = Math.max(0, depth - 1);
-      buf += ch;
       continue;
     }
-    if (depth === 0 && /\s/.test(ch)) {
-      if (buf) {
-        out.push(buf);
-        buf = '';
-      }
-      continue;
-    }
-    buf += ch;
+    if (depth === 0) yield [i, ch];
   }
-  if (buf) out.push(buf);
-  return out;
+}
+
+/** 按后代组合器(空白)切分,保留既有调用方看到的显式组合器文本。 */
+export function splitSelectorSegments(selector: string): string[] {
+  const segments: string[] = [];
+  let start = 0;
+  for (const [index, ch] of topLevelCharacters(selector)) {
+    if (!/\s/.test(ch)) continue;
+    if (index > start) segments.push(selector.slice(start, index));
+    start = index + 1;
+  }
+  if (start < selector.length) segments.push(selector.slice(start));
+  return segments;
+}
+
+export function splitSelectorGroups(selector: string): string[] {
+  const groups: string[] = [];
+  let start = 0;
+  let previousIndex = -1;
+  let trailingSpace = 0;
+  for (const [index, ch] of topLevelCharacters(selector)) {
+    if (ch === ',') {
+      if (index - trailingSpace > start) groups.push(selector.slice(start, index - trailingSpace));
+      start = index + 1;
+      trailingSpace = 0;
+    } else if (/[\t\n\f\r ]/.test(ch)) {
+      if (index === start) start += 1;
+      else trailingSpace = index === previousIndex + 1 ? trailingSpace + 1 : 1;
+    } else {
+      trailingSpace = 0;
+    }
+    previousIndex = index;
+  }
+  if (previousIndex !== selector.length - 1) trailingSpace = 0;
+  if (start < selector.length - trailingSpace) groups.push(selector.slice(start, selector.length - trailingSpace));
+  return groups;
+}
+
+export function parseSelectorSteps(selector: string): SelectorStep[] {
+  const steps: SelectorStep[] = [];
+  let start = 0;
+  let combinator: SelectorCombinator | null = null;
+  for (const [index, ch] of topLevelCharacters(selector)) {
+    const explicit = ch === '>' || ch === '+' || ch === '~';
+    if (!explicit && !/[\t\n\f\r ]/.test(ch)) continue;
+    if (index > start) {
+      steps.push({ combinator, selector: selector.slice(start, index) });
+      combinator = ' ';
+    }
+    if (explicit && steps.length > 0) combinator = ch;
+    start = index + 1;
+  }
+  if (start < selector.length) steps.push({ combinator, selector: selector.slice(start) });
+  return steps;
 }

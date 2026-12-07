@@ -201,11 +201,34 @@ export interface PageRefs {
 export type ChatMessage = UserMessage | AssistantMessage | ToolResultMessage;
 export type { AssistantMessage, ToolResultMessage, UserMessage };
 
-/** 每会话 composer 草稿(输入文本 + 引用标签页 + 框选元素),随会话持久化到 IndexedDB */
+export interface DraftImage {
+  id: string;
+  /** Base64 without a data: prefix, matching pi-ai ImageContent.data. */
+  data: string;
+  mimeType: string;
+  name?: string;
+}
+
+export const MAX_DRAFT_IMAGES = 6;
+
+export interface DraftFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  content: string;
+  truncated?: boolean;
+}
+
+export const MAX_DRAFT_FILES = 6;
+
+/** 每会话 composer 草稿(输入文本、附件、引用标签页与框选元素),持久化到 IndexedDB */
 export interface SessionDraft {
   input: string;
   refTabs: RefTab[];
   pickedElements: PickedElement[];
+  images?: DraftImage[];
+  files?: DraftFile[];
   /**
    * 会话级网页引用开关(缺省 = 开;仅显式 false 表示**本会话**已关闭)。
    * 引用本身就是会话级的(引用组、框选元素都存在这里),开关必须与它同域:

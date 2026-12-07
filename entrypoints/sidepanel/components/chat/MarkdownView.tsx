@@ -1,5 +1,5 @@
-import React, { memo, useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 import { i18n } from '#i18n';
@@ -10,7 +10,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import { highlightToHtml, normalizeShikiLang, onShikiReady } from '@/lib/shiki';
+import { highlightToHtml, isShikiReady as isShikiReadyLocal, normalizeShikiLang, onShikiReady } from '@/lib/shiki';
+import { splitMarkdownBlocks } from '@/lib/streamSmooth';
 
 interface MarkdownViewProps {
   content: string;
@@ -41,8 +42,6 @@ function useShikiReady(): boolean {
   useEffect(() => onShikiReady(() => setReady(true)), []);
   return ready;
 }
-
-import { isShikiReady as isShikiReadyLocal } from '@/lib/shiki';
 
 /** 代码块容器:shiki HTML(双主题变量)或降级纯文本;右上角常驻复制按钮 */
 /** 流式期间的最小高亮间隔(ms):块越大间隔越长,避免大块高频分词 */
@@ -160,75 +159,109 @@ function PreWithCopy({
   );
 }
 
+const REMARK_PLUGINS = [remarkGfm];
+
+function buildMarkdownComponents(live: boolean): Components {
+  return {
+    a: ({ href, children, ...props }) => (
+      <a
+        href={href}
+        target="_blank"
+        rel="noreferrer noopener"
+        className="text-primary underline hover:opacity-80 transition-opacity"
+        {...props}
+      >
+        {children}
+      </a>
+    ),
+    pre: ({ children }) => {
+      // react-markdown v9:pre 的 children 是 <code className="language-x"> 元素
+      const codeEl = Array.isArray(children) ? children[0] : children;
+      if (React.isValidElement(codeEl)) {
+        const props = codeEl.props as { className?: string; children?: React.ReactNode };
+        const lang = normalizeShikiLang(props.className);
+        const text = extractText(props.children).replace(/\n$/, '');
+        return (
+          <CodeBlock code={text} lang={lang} live={live}>
+            {codeEl}
+          </CodeBlock>
+        );
+      }
+      return (
+        <PreWithCopy html={null} copyText={extractText(children)}>
+          {children}
+        </PreWithCopy>
+      );
+    },
+    table: ({ children, ...props }) => (
+      <div className="typeset-scroll my-2">
+        <table {...props}>{children}</table>
+      </div>
+    ),
+    code: ({ className: codeClassName, children, ...props }) => {
+      const isInline = !codeClassName;
+      if (isInline) {
+        return (
+          <code
+            className="rounded bg-secondary/80 px-1.5 py-0.5 text-xs font-mono text-foreground font-medium"
+            {...props}
+          >
+            {children}
+          </code>
+        );
+      }
+      return (
+        <code className={codeClassName} {...props}>
+          {children}
+        </code>
+      );
+    },
+  };
+}
+
+/** 模块级稳定映射:防每次渲染新建 components 对象导致 CodeBlock 被反复卸载重建 */
+const STATIC_COMPONENTS = buildMarkdownComponents(false);
+const LIVE_COMPONENTS = buildMarkdownComponents(true);
+
+/** 单个顶层 Markdown 块(memo 冻结):流式期间前序闭合块零重解析、零重渲 */
+const MarkdownBlock = memo(function MarkdownBlock({
+  content,
+  live,
+  shikiReady: _shikiReady,
+}: {
+  content: string;
+  live: boolean;
+  /** 高亮器就绪版本信号:仅在未就绪→就绪切换一次,驱动已有代码块升级高亮 */
+  shikiReady: boolean;
+}) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      components={live ? LIVE_COMPONENTS : STATIC_COMPONENTS}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+
 export const MarkdownView = memo(function MarkdownView({
   content,
   className = '',
   live = false,
 }: MarkdownViewProps) {
   // 高亮器就绪后触发一次重渲染(未就绪期间渲染的纯文本代码块升级为 shiki)
-  useShikiReady();
+  const shikiReady = useShikiReady();
+  const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
   return (
     <div className={`typeset typeset-chat ${className}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({ href, children, ...props }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="text-primary underline hover:opacity-80 transition-opacity"
-              {...props}
-            >
-              {children}
-            </a>
-          ),
-          pre: ({ children }) => {
-            // react-markdown v9:pre 的 children 是 <code className="language-x"> 元素
-            const codeEl = Array.isArray(children) ? children[0] : children;
-            if (React.isValidElement(codeEl)) {
-              const props = codeEl.props as { className?: string; children?: React.ReactNode };
-              const lang = normalizeShikiLang(props.className);
-              const text = extractText(props.children).replace(/\n$/, '');
-              return (
-                <CodeBlock code={text} lang={lang} live={live}>
-                  {codeEl}
-                </CodeBlock>
-              );
-            }
-            return (
-              <PreWithCopy html={null} copyText={extractText(children)}>
-                {children}
-              </PreWithCopy>
-            );
-          },
-          table: ({ children, ...props }) => (
-            <div className="typeset-scroll my-2">
-              <table {...props}>{children}</table>
-            </div>
-          ),
-          code: ({ className: codeClassName, children, ...props }) => {
-            const isInline = !codeClassName;
-            if (isInline) {
-              return (
-                <code
-                  className="rounded bg-secondary/80 px-1.5 py-0.5 text-xs font-mono text-foreground font-medium"
-                  {...props}
-                >
-                  {children}
-                </code>
-              );
-            }
-            return (
-              <code className={codeClassName} {...props}>
-                {children}
-              </code>
-            );
-          },
-        }}
-      >
-        {content}
-      </ReactMarkdown>
+      {blocks.map((block, index) => (
+        <MarkdownBlock
+          key={index}
+          content={block}
+          live={live && index === blocks.length - 1}
+          shikiReady={shikiReady}
+        />
+      ))}
     </div>
   );
 });

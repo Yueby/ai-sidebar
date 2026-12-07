@@ -1,10 +1,11 @@
 import { i18n } from '#i18n';
-import type { Session, Settings } from '@/lib/types';
+import type { Session, Settings, Skill } from '@/lib/types';
 import { listSessions } from '@/lib/sessionStore';
+import { listSkills } from '@/lib/skillStore';
 
 /**
  * 同步载荷(审计拍板:全量快照单文件,不做增量合并):
- *   JSON(设置 + 全部会话)→ gzip(zstd 可用时用,回退 gzip)→ 可选 AES-GCM 加密 → 二进制
+ *   JSON(设置 + 全部会话 + 技能)→ gzip → 可选 AES-GCM 加密 → 二进制
  * 文件格式:
  *   明文:gzip 字节(魔数 0x1f8b 天然可识别)
  *   加密:'AISYN1' + salt(16) + iv(12) + AES-GCM 密文(密码 PBKDF2-SHA256 150k 派生)
@@ -14,17 +15,18 @@ const MAGIC_ENC = new TextEncoder().encode('AISYN1');
 const PBKDF2_ITERATIONS = 150000;
 
 export interface SyncBundle {
-  version: 1;
+  version: 1 | 2;
   exportedAt: number;
   settings: Settings;
   sessions: Session[];
   activeSessionId: string | null;
+  skills?: Skill[];
 }
 
 /** 收集本地全量数据(settings 由调用方传入当前 store 值) */
 export async function buildSyncBundle(settings: Settings, activeSessionId: string | null): Promise<SyncBundle> {
-  const sessions = await listSessions();
-  return { version: 1, exportedAt: Date.now(), settings, sessions, activeSessionId };
+  const [sessions, skills] = await Promise.all([listSessions(), listSkills()]);
+  return { version: 2, exportedAt: Date.now(), settings, sessions, activeSessionId, skills };
 }
 
 /** 压缩:恒用 gzip(备份文件必须跨版本/跨设备可读;自描述魔数 0x1f8b) */
@@ -82,13 +84,25 @@ export type ParsedSyncBlob =
   | { kind: 'encrypted'; blob: Uint8Array }
   | { kind: 'invalid'; error: string };
 
+function isSyncBundle(value: unknown): value is SyncBundle {
+  const json = value as Partial<SyncBundle> | null;
+  return (
+    (json?.version === 1 || json?.version === 2) &&
+    Array.isArray(json.sessions) &&
+    typeof json.settings === 'object' &&
+    json.settings !== null &&
+    !Array.isArray(json.settings) &&
+    (json.skills === undefined || Array.isArray(json.skills))
+  );
+}
+
 /** 识别并解析远端二进制:加密文件返回 encrypted(需调用方提供密码后走 decryptSyncBlob) */
 export async function parseSyncBlob(blob: Uint8Array): Promise<ParsedSyncBlob> {
   const magic = new TextDecoder().decode(blob.slice(0, MAGIC_ENC.length));
   if (magic === 'AISYN1') return { kind: 'encrypted', blob };
   try {
-    const json = JSON.parse(new TextDecoder().decode(await decompress(blob))) as SyncBundle;
-    if (json?.version !== 1 || !Array.isArray(json.sessions) || typeof json.settings !== 'object') {
+    const json: unknown = JSON.parse(new TextDecoder().decode(await decompress(blob)));
+    if (!isSyncBundle(json)) {
       return { kind: 'invalid', error: i18n.t('sync.error.invalidFile') };
     }
     return { kind: 'bundle', bundle: json };
@@ -113,13 +127,13 @@ export async function decryptSyncBlob(blob: Uint8Array, password: string): Promi
   } catch {
     throw new Error(i18n.t('sync.error.decryptFailed'));
   }
-  let json: SyncBundle;
+  let json: unknown;
   try {
-    json = JSON.parse(new TextDecoder().decode(await decompress(compressed))) as SyncBundle;
+    json = JSON.parse(new TextDecoder().decode(await decompress(compressed)));
   } catch {
     throw new Error(i18n.t('sync.error.corruptFile'));
   }
-  if (json?.version !== 1 || !Array.isArray(json.sessions)) throw new Error(i18n.t('sync.error.corruptFile'));
+  if (!isSyncBundle(json)) throw new Error(i18n.t('sync.error.corruptFile'));
   return json;
 }
 

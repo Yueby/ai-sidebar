@@ -10,7 +10,8 @@
 import { i18n } from '#i18n';
 import type { Session } from '@/lib/types';
 import type { AssistantMessage, ToolResultMessage, UserMessage } from '@earendil-works/pi-ai';
-import { collectPageRefs } from './pageRefs';
+import { collectPageRefs, stripPageRefs } from './pageRefs';
+import { escapeXmlAttr, parseAttachedFiles, parseAttachedFileTag, parseAttachedImageTag, stripAttachedFiles } from './attachments';
 
 /** 单个工具结果文本上限;超限时保留头尾(尾部是指纹/状态等元数据行,反馈场景需要) */
 const TOOL_OUTPUT_LIMIT = 1500;
@@ -25,18 +26,21 @@ function fmtTime(ts: number): string {
 
 /** 用户消息文本:string / blocks;剥 page-refs、picked-element 转可读行、图片占位 */
 function userContentText(m: UserMessage): string {
-  const raw =
-    typeof m.content === 'string'
-      ? m.content
-      : m.content
-          .map((b) => {
-            if (b.type === 'text') return b.text;
-            if (b.type === 'image') return i18n.t('exportFile.image');
-            return '';
-          })
-          .join('\n');
-  return raw
-    .replace(/<page-refs>[\s\S]*?<\/page-refs>/g, '')
+  const files = parseAttachedFiles(m.content);
+  const raw = typeof m.content === 'string'
+    ? m.content
+    : m.content.flatMap((block) => block.type === 'text' ? [block.text] : []).join('\n');
+  const inlineImages = new Set<number>();
+  const text = stripAttachedFiles(stripPageRefs(raw))
+    .replace(/<attached-image(?=[\s/>])[^>]*>/g, (tag) => {
+      const image = parseAttachedImageTag(tag);
+      if (image?.index) inlineImages.add(image.index);
+      return image?.name ? `[Image: ${escapeXmlAttr(image.name)}]` : i18n.t('exportFile.image');
+    })
+    .replace(/<attached-file(?=[\s/>])[^>]*>/g, (tag) => {
+      const file = parseAttachedFileTag(tag);
+      return file?.name ? `[File: ${escapeXmlAttr(file.name)}]` : '[File]';
+    })
     .replace(/<picked-element\b[^>]*\/>/g, (block) => {
       const attr = (name: string) => block.match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? '';
       const label = attr('label');
@@ -45,6 +49,19 @@ function userContentText(m: UserMessage): string {
       return `${i18n.t('exportFile.pickedElement', { label: label || tagName || i18n.t('exportFile.unknownElement') })}${tabId ? ` (tab ${tabId})` : ''}`;
     })
     .trim();
+  const missingImages: string[] = [];
+  if (typeof m.content !== 'string') {
+    let index = 0;
+    for (const block of m.content) {
+      if (block.type === 'image' && !inlineImages.has(++index)) missingImages.push(i18n.t('exportFile.image'));
+    }
+  }
+  const fileDetails = files.map((file) => {
+    const content = truncate(file.content, TOOL_OUTPUT_LIMIT);
+    const fence = '~'.repeat(Math.max(2, ...Array.from(content.matchAll(/~+/g), ([run]) => run.length)) + 1);
+    return details(escapeXmlAttr(file.name), `${fence}\n${content}\n${fence}`);
+  });
+  return [[text, ...missingImages].filter(Boolean).join('\n'), ...fileDetails].filter(Boolean).join('\n\n');
 }
 
 /** 折叠 <details> 块(GitHub 风格 MD 可展开) */

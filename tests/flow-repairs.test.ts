@@ -30,7 +30,7 @@ import {
   sessionAgentFor,
   disposeSessionAgent,
   disposeAllSessionAgents,
-  enqueueSessionFollowUp,
+  enqueueSessionSteering,
   cancelQueuedMessage,
 } from '../lib/agent';
 import { isSkillLoaded, markSkillsInText } from '../lib/skillRuntime';
@@ -203,9 +203,9 @@ test('R04:从 UI 移除排队消息调用 cancelQueuedMessage，Agent 队列真�
       { id: 'q-3', sessionId: sid, text: 'Message 3', message: m3 },
     ];
 
-    enqueueSessionFollowUp(sid, m1);
-    enqueueSessionFollowUp(sid, m2);
-    enqueueSessionFollowUp(sid, m3);
+    enqueueSessionSteering(sid, m1);
+    enqueueSessionSteering(sid, m2);
+    enqueueSessionSteering(sid, m3);
 
     // 用户在 UI 点击删除 q-2 (m2)
     const toRemove = uiQueue.find((q) => q.id === 'q-2');
@@ -221,7 +221,7 @@ test('R04:从 UI 移除排队消息调用 cancelQueuedMessage，Agent 队列真�
       ['q-1', 'q-3'],
     );
 
-    // 释放首轮，观察 Agent 自动消费 followUp
+    // 释放首轮，观察 Agent 自动消费引导消息
     releaseFirst!();
     await run;
 

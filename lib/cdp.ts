@@ -1,12 +1,12 @@
 /**
- * CDP 特权层(chrome.debugger):极简白名单,仅暴露可信输入原语。
+ * CDP 特权层(chrome.debugger):白名单暴露可信输入原语与只读页面采集。
  *
  * 动机:合成事件(WheelEvent/MouseEvent/KeyboardEvent)无 isTrusted,浏览器默认
  * 行为(滚动/导航)不响应,校验 isTrusted 的页面监听器也会拒绝。CDP Input.*
  * 产生与真实鼠标/键盘等价的可信输入(Playwright 底层同机制)。
  *
- * 边界:白名单仅 Input 域输入方法与只读的 Page.captureScreenshot(后台标签截图必须走 CDP——
- * 扩展 API captureVisibleTab 只能截活动标签);按需 attach,60s 闲置自动 detach,不留常驻附加;
+ * 边界:白名单仅 Input 域输入方法与只读截图、帧树、可访问性树及其子会话管理;
+ * 按需 attach,60s 闲置自动 detach,不留常驻附加;
  * 附加失败(chrome:// 页、已有调试器、DevTools 占用)返回 not_dispatched,由上层降级。
  *
  * 三态契约:not_dispatched = 确认未调用任何输入命令(可安全换路径重试);
@@ -18,6 +18,13 @@
  * 后续命令直接失败而不自动重新附加。
  */
 import { browser } from 'wxt/browser';
+import {
+  cdpAxNodesToA11yNodes,
+  extractCrossOriginFrames,
+  type CdpFrameTreeNode,
+  type CdpRawAxNode,
+  type CrossOriginFrameTree,
+} from './cdpAxTree';
 
 /** 领取连接租约(当前 detach 代次):多命令序列共享同一租约,中途断开则后续命令全部失败 */
 export function cdpLease(): number {
@@ -50,6 +57,10 @@ export const CDP_ALLOWED_METHODS = [
   'Input.insertText',
   'Input.dispatchKeyEvent',
   'Page.captureScreenshot',
+  'Page.getFrameTree',
+  'Accessibility.getFullAXTree',
+  'Target.setAutoAttach',
+  'Target.detachFromTarget',
 ] as const;
 export type CdpMethod = (typeof CDP_ALLOWED_METHODS)[number];
 
@@ -321,6 +332,103 @@ export async function captureScreenshotViaCdp(
       return typeof data === 'string' && data.length > 0 ? `data:image/png;base64,${data}` : null;
     } catch {
       return null;
+    }
+  });
+}
+
+async function readFrameAxTree(
+  target: Parameters<typeof browser.debugger.sendCommand>[0],
+  frame: Omit<CrossOriginFrameTree, 'nodes' | 'error'>,
+  params: { frameId?: string },
+): Promise<CrossOriginFrameTree> {
+  const method: CdpMethod = 'Accessibility.getFullAXTree';
+  if (!isAllowedMethod(method)) {
+    return { ...frame, nodes: [], error: 'Chrome could not read this frame’s accessibility tree. Use open_page to read its URL separately.' };
+  }
+  try {
+    const result = await browser.debugger.sendCommand(target, method, params) as
+      { nodes?: CdpRawAxNode[] } | undefined;
+    return { ...frame, nodes: cdpAxNodesToA11yNodes(result?.nodes ?? []) };
+  } catch {
+    return { ...frame, nodes: [], error: 'Chrome could not read this frame’s accessibility tree. Use open_page to read its URL separately.' };
+  }
+}
+
+/** 只读跨源帧采集,与截图、输入共用操作锁和连接生命周期。 */
+export async function captureCrossOriginFramesAxTrees(
+  tabId: number,
+  signal?: AbortSignal,
+): Promise<CrossOriginFrameTree[] | null> {
+  return withCdpInputLock(async () => {
+    if (!browser.debugger || signal?.aborted || !(await ensureAttached(tabId, signal))) return null;
+    if (detachTimer) clearTimeout(detachTimer);
+    detachTimer = null;
+    const epoch = detachEpoch;
+    const canRead = () => !signal?.aborted && epoch === detachEpoch && attachedTabId === tabId;
+    const maxFrames = 8;
+    try {
+      const frameTreeMethod: CdpMethod = 'Page.getFrameTree';
+      if (!canRead() || !isAllowedMethod(frameTreeMethod)) return null;
+      const result = await browser.debugger.sendCommand({ tabId }, frameTreeMethod) as
+        { frameTree?: CdpFrameTreeNode } | undefined;
+      if (!result?.frameTree || !canRead()) return null;
+
+      const trees: CrossOriginFrameTree[] = [];
+      for (const frame of extractCrossOriginFrames(result.frameTree, maxFrames)) {
+        if (!canRead()) return null;
+        trees.push(await readFrameAxTree({ tabId }, frame, { frameId: frame.frameId }));
+      }
+      const events = browser.debugger.onEvent;
+      if (!canRead()) return null;
+      if (!events || trees.length >= maxFrames) return trees;
+
+      const mainUrl = result.frameTree.frame.url;
+      const mainOrigin = URL.canParse(mainUrl) ? new URL(mainUrl).origin : undefined;
+      const childSessions = new Set<string>();
+      const oopifs = new Map<string, { frameId: string; url: string }>();
+      const onEvent: Parameters<typeof events.addListener>[0] = (source, method, params) => {
+        if (source.tabId !== tabId || method !== 'Target.attachedToTarget') return;
+        const { sessionId, targetInfo } = (params ?? {}) as {
+          sessionId?: string;
+          targetInfo?: { type?: string; targetId?: string; url?: string };
+        };
+        if (typeof sessionId !== 'string' || !sessionId.trim()) return;
+        childSessions.add(sessionId);
+        if (targetInfo?.type !== 'iframe' || typeof targetInfo.url !== 'string' || !URL.canParse(targetInfo.url)) return;
+        const url = new URL(targetInfo.url);
+        if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin === mainOrigin) return;
+        oopifs.set(sessionId, { frameId: targetInfo.targetId || sessionId, url: targetInfo.url });
+      };
+
+      const autoAttachMethod: CdpMethod = 'Target.setAutoAttach';
+      const detachMethod: CdpMethod = 'Target.detachFromTarget';
+      if (!isAllowedMethod(autoAttachMethod) || !isAllowedMethod(detachMethod)) return trees;
+      const autoAttachParams = { waitForDebuggerOnStart: false, flatten: true };
+      events.addListener(onEvent);
+      try {
+        try {
+          await browser.debugger.sendCommand({ tabId }, autoAttachMethod, { ...autoAttachParams, autoAttach: true });
+        } catch {
+          return canRead() ? trees : null;
+        }
+        for (const [sessionId, frame] of oopifs) {
+          if (!canRead()) return null;
+          if (trees.length >= maxFrames) break;
+          if (trees.some((tree) => tree.frameId === frame.frameId || tree.url === frame.url)) continue;
+          trees.push(await readFrameAxTree({ tabId, sessionId }, frame, {}));
+        }
+      } finally {
+        events.removeListener(onEvent);
+        await browser.debugger.sendCommand({ tabId }, autoAttachMethod, { ...autoAttachParams, autoAttach: false }).catch(() => {});
+        for (const sessionId of childSessions) {
+          await browser.debugger.sendCommand({ tabId }, detachMethod, { sessionId }).catch(() => {});
+        }
+      }
+      return canRead() ? trees : null;
+    } catch {
+      return null;
+    } finally {
+      if (epoch === detachEpoch && attachedTabId === tabId) scheduleDetach(60_000);
     }
   });
 }

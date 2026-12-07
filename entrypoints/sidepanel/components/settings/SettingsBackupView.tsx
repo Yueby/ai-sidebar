@@ -402,18 +402,39 @@ export function SettingsBackupView({ settings, onUpdateSettings, onRestoreAll, l
         </p>
       </div>
 
-      {/* 恢复确认:展示远端/本地时间对比,选边由用户显式点击 */}
+      {/* 恢复确认:展示远端/本地时间与会话/技能计数对比,选边由用户显式点击 */}
       <AlertDialog open={remoteBundle !== null} onOpenChange={(open) => !open && setRemoteBundle(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{i18n.t('sync.restoreConfirmTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
               {i18n.t('sync.restoreConfirmDesc', { time: fmtTime(remoteBundle?.exportedAt) })}
-              <br />
-              {i18n.t('sync.restoreConfirmLocal', { time: fmtTime(latestLocalSessionAt ?? 0) })}
-              {remoteSize !== null ? `\n${i18n.t('sync.restoreConfirmSize', { size: formatBytes(remoteSize) })}` : ''}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {remoteBundle && (
+            <div className="rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-foreground font-medium">
+                <span>{i18n.t('sync.restoreConfirmSessions', { count: remoteBundle.sessions.length })}</span>
+                {Array.isArray(remoteBundle.skills) && (
+                  <>
+                    <span className="text-border" aria-hidden="true">·</span>
+                    <span>{i18n.t('sync.restoreConfirmSkills', { count: remoteBundle.skills.length })}</span>
+                  </>
+                )}
+              </div>
+              {remoteBundle.skills === undefined && (
+                <p className="text-[11px] text-muted-foreground leading-snug">
+                  {i18n.t('sync.restoreConfirmSkillsLegacy')}
+                </p>
+              )}
+              <div className="border-t border-border/50 pt-1.5 space-y-0.5 text-[11px] text-muted-foreground">
+                <div>{i18n.t('sync.restoreConfirmLocal', { time: fmtTime(latestLocalSessionAt ?? 0) })}</div>
+                {remoteSize !== null && (
+                  <div>{i18n.t('sync.restoreConfirmSize', { size: formatBytes(remoteSize) })}</div>
+                )}
+              </div>
+            </div>
+          )}
           <AlertDialogFooter className="flex-row justify-end gap-2">
             <AlertDialogCancel onClick={() => setRemoteBundle(null)}>{i18n.t('sync.cancel')}</AlertDialogCancel>
             <AlertDialogAction

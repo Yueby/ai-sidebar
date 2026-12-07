@@ -1,21 +1,23 @@
-import { mergeAttributes, Node } from '@tiptap/core';
+import { Node } from '@tiptap/core';
 import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { ReactNodeViewRenderer } from '@tiptap/react';
 import { BadgeNodeView } from './BadgeNodeView';
-import { serializePickedElementBlock } from './editorSerialize';
+import { buildFileBadgeAttrs, buildImageBadgeAttrs, serializePickedElementBlock } from './editorSerialize';
 
 const badgeSelectionKey = new PluginKey('inlineBadgeSelection');
 
 export interface InlineBadgeAttrs {
-  badgeType: 'url' | 'element';
+  badgeType: 'url' | 'element' | 'image' | 'file';
   /** element 徽章:数据侧标记号(与 refs.elements[].id 一致) */
   elementId: number;
   tabId: number;
   selector: string;
   tagName: string;
   label: string;
-  /** 消息文本内的自闭合块字符串(单一表示;extract 直接消费) */
+  attachmentId: string;
+  fileSize: number;
+  /** 消息文本内的标记字符串(extract 直接消费) */
   serialized: string;
 }
 
@@ -35,6 +37,8 @@ export const InlineBadge = Node.create({
       selector: { default: '' },
       tagName: { default: '' },
       label: { default: '' },
+      attachmentId: { default: '' },
+      fileSize: { default: 0 },
       serialized: { default: '' },
     };
   },
@@ -56,11 +60,49 @@ export const InlineBadge = Node.create({
           return { ...attrs, serialized: serializePickedElementBlock(attrs) };
         },
       },
+      {
+        tag: 'attached-image[id]',
+        getAttrs: (el) => buildImageBadgeAttrs({
+          id: el.getAttribute('id') ?? '',
+          name: el.getAttribute('name') ?? '',
+        }),
+      },
+      {
+        tag: 'attached-file[id]',
+        getAttrs: (el) => buildFileBadgeAttrs({
+          id: el.getAttribute('id') ?? '',
+          name: el.getAttribute('name') ?? '',
+          size: parseInt(el.getAttribute('size') ?? '', 10) || 0,
+        }),
+      },
+      {
+        tag: 'url-ref',
+        getAttrs: (el) => {
+          const label = el.getAttribute('label') ?? '';
+          return { badgeType: 'url', label, serialized: `[url: ${label}]` };
+        },
+      },
     ];
   },
 
-  renderHTML({ HTMLAttributes }) {
-    return ['picked-element', mergeAttributes(HTMLAttributes)];
+  renderHTML({ node }) {
+    const attrs = node.attrs as InlineBadgeAttrs;
+    switch (attrs.badgeType) {
+      case 'image':
+        return ['attached-image', { id: attrs.attachmentId, name: attrs.label }];
+      case 'file':
+        return ['attached-file', { id: attrs.attachmentId, name: attrs.label, size: attrs.fileSize }];
+      case 'url':
+        return ['url-ref', { label: attrs.label }];
+      default:
+        return ['picked-element', {
+          elementId: attrs.elementId,
+          tabId: attrs.tabId,
+          selector: attrs.selector,
+          tagName: attrs.tagName,
+          label: attrs.label,
+        }];
+    }
   },
 
   addNodeView() {

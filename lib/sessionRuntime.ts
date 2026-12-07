@@ -44,8 +44,8 @@ export class SessionRuntime {
   private seq = 0;
   /** 在途请求(停止按钮按会话中止) */
   private abortCtrl: AbortController | null = null;
-  /** 流式增量节流(终值不丢;token 级直推 store 会让长对话卡顿) */
-  private throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 流式增量节流取消器(浏览器按 rAF 帧同步冲刷，Node/单测退化 setTimeout) */
+  private cancelFlush: (() => void) | null = null;
   private pendingContent = '';
   private pendingThinking = '';
   /** AI 自主压缩标记(compact_context 工具置位;轮末消费) */
@@ -116,10 +116,7 @@ export class SessionRuntime {
     this.pendingContent = '';
     this.pendingThinking = '';
     this.compactRequested = false;
-    if (this.throttleTimer) {
-      clearTimeout(this.throttleTimer);
-      this.throttleTimer = null;
-    }
+    this.clearPendingFlush();
     if (import.meta.env?.DEV) {
       // P0 诊断:beginRun 会把快照重置为空(含 inFlight)。若重置前 inFlight 非空且这些消息
       // 还没进 store,屏幕上就会“整轮消失、只剩刚发出的用户消息”。
@@ -140,10 +137,7 @@ export class SessionRuntime {
   /** 结束一轮 run(仅所有者可拆卸);返回是否为本轮所有者 */
   endRun(seq: number): boolean {
     if (seq !== this.seq) return false;
-    if (this.throttleTimer) {
-      clearTimeout(this.throttleTimer);
-      this.throttleTimer = null;
-    }
+    this.clearPendingFlush();
     this.abortCtrl = null;
     this.pendingContent = '';
     this.pendingThinking = '';
@@ -168,10 +162,7 @@ export class SessionRuntime {
     this.disposed = true;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
-    if (this.throttleTimer) {
-      clearTimeout(this.throttleTimer);
-      this.throttleTimer = null;
-    }
+    this.clearPendingFlush();
     this.listeners.clear();
   }
 
@@ -179,28 +170,39 @@ export class SessionRuntime {
     return this.disposed;
   }
 
-  // ── 流式写入(节流)────────────────────────────────────────────────────
+  private clearPendingFlush(): void {
+    if (!this.cancelFlush) return;
+    const cancel = this.cancelFlush;
+    this.cancelFlush = null;
+    cancel();
+  }
 
-  /** 收到 assistant message_update:攒最新值,节流冲刷到快照 */
+  // ── 流式写入(rAF 帧同步冲刷)───────────────────────────────────────────
+
+  /** 收到 assistant message_update:攒最新值,浏览器按 rAF 每帧同步冲刷,无 rAF 退化 setTimeout */
   pushStreamDelta(seq: number, content: string, thinking: string, flushMs: number): void {
     if (!this.isOwner(seq)) return;
     this.pendingContent = content;
     this.pendingThinking = thinking;
-    if (this.throttleTimer) return;
-    this.throttleTimer = setTimeout(() => {
-      this.throttleTimer = null;
+    if (this.cancelFlush) return;
+    const flush = () => {
+      this.cancelFlush = null;
       if (!this.isOwner(seq)) return;
       this.patch({ content: this.pendingContent, thinking: this.pendingThinking });
-    }, flushMs);
+    };
+    if (flushMs > 0 && typeof globalThis.requestAnimationFrame === 'function') {
+      const rafId = globalThis.requestAnimationFrame(flush);
+      this.cancelFlush = () => globalThis.cancelAnimationFrame(rafId);
+    } else {
+      const timerId = setTimeout(flush, flushMs);
+      this.cancelFlush = () => clearTimeout(timerId);
+    }
   }
 
   /** assistant/toolResult message_end:整体入 in-flight,并清空 live 流式态(交接无闪烁) */
   pushInFlight(seq: number, message: ChatMessage): void {
     if (!this.isOwner(seq)) return;
-    if (this.throttleTimer) {
-      clearTimeout(this.throttleTimer);
-      this.throttleTimer = null;
-    }
+    this.clearPendingFlush();
     this.pendingContent = '';
     this.pendingThinking = '';
     if (import.meta.env?.DEV) {
@@ -346,8 +348,8 @@ export function disposeAllRuntimes(): void {
 
 // ── Agent 事件桥接(常驻订阅;pi 的 AgentSession 同款做法)──────────────────
 
-/** 流式冲刷间隔:token 级增量直推 store 会让长对话全列表重绘卡顿 */
-const STREAM_FLUSH_INTERVAL_MS = 50;
+/** 流式冲刷间隔(浏览器优先 rAF 帧同步,无 rAF 环境退化为 16ms 定时冲刷) */
+const STREAM_FLUSH_INTERVAL_MS = 16;
 
 /**
  * 把 pi Agent 的生命周期事件写入对应会话的 runtime。

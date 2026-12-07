@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type {
   ChatMessage,
+  DraftFile,
+  DraftImage,
   ModelConfig,
   PageRefs,
   PickedElement,
@@ -11,7 +13,9 @@ import type {
   Settings,
   UserMessage,
 } from '@/lib/types';
-import { activeSessionIdItem, createSession, createUserMessage, titleFromText } from '@/lib/storage';
+import { MAX_DRAFT_FILES, MAX_DRAFT_IMAGES } from '@/lib/types';
+import { parseAttachedFiles, resolveOutgoingAttachments, serializeDraftFileBlock, serializeDraftImageBlock } from '@/lib/attachments';
+import { activeSessionIdItem, createSession, createUserMessage, titleFromText, userMessageImages } from '@/lib/storage';
 import { saveSession } from '@/lib/sessionStore';
 import { mergeTranscriptKeepingHistory } from '@/lib/sessionRecord';
 import { findActiveModel, resolveReasoningLevel } from '@/lib/providers';
@@ -20,7 +24,7 @@ import {
   hasSessionAgent,
   runAgentTurn,
   sessionAgentFor,
-  enqueueSessionFollowUp,
+  enqueueSessionSteering,
   clearSessionQueue,
 } from '@/lib/agent';
 import { getErrorMessage } from '@/lib/utils';
@@ -39,6 +43,30 @@ import { dropPendingDraftSave, EMPTY_DRAFT } from '../store/sessionSlice';
 interface FrozenPayload {
   refTabs: RefTab[];
   pickedElements: PickedElement[];
+}
+
+interface SendMessageOptions {
+  preserveDraft?: boolean;
+  frozen?: FrozenPayload;
+  files?: DraftFile[];
+}
+
+function clearSentDraft(
+  draft: SessionDraft,
+  sentImages: readonly DraftImage[] = [],
+  sentFiles: readonly DraftFile[] = [],
+): SessionDraft {
+  const cleared = draftAfterSend(draft);
+  const imageIds = new Set(sentImages.map((image) => image.id));
+  const fileIds = new Set(sentFiles.map((file) => file.id));
+  const images = (draft.images ?? []).filter((image) => !imageIds.has(image.id));
+  const files = (draft.files ?? []).filter((file) => !fileIds.has(file.id));
+  if (images.length) cleared.images = images;
+  else delete cleared.images;
+  if (files.length) cleared.files = files;
+  else delete cleared.files;
+  cleared.input = [...images.map(serializeDraftImageBlock), ...files.map(serializeDraftFileBlock)].join(' ');
+  return cleared;
 }
 
 /**
@@ -177,7 +205,7 @@ export function useChatTurn(params: {
 
   // 引用稳定的 handleSendMessage 指针(避免循环依赖,供出队延后调用;可指定目标会话后台发送)
   const handleSendMessageRef = useRef<
-    (text: string, targetSessionId?: string, frozen?: FrozenPayload) => Promise<void>
+    (text: string, targetSessionId?: string, images?: DraftImage[], options?: SendMessageOptions) => Promise<void>
   >(async () => {});
 
   /** 某会话当前是否忙(自身有 run/门控/准备中/压缩中) */
@@ -205,8 +233,7 @@ export function useChatTurn(params: {
     (sessionId: string) => {
       if (isSessionBusy(sessionId)) return;
       const s = useAppStore.getState();
-      // 主路径:Agent 原生队列非空(入队即 followUp)→ 空闲窗口用 continue 消费。
-      // Agent 自身在 run 内会自动消费 followUp,这里只负责“run 已结束但队列还有”的窗口。
+      // Agent 在 run 内会自动消费引导消息，这里用 continue 接续空闲时仍留在队列里的消息。
       const agent = sessionAgentFor(sessionId);
       if (agent?.hasQueuedMessages()) {
         void runContinueTurnRef.current(sessionId);
@@ -217,9 +244,12 @@ export function useChatTurn(params: {
       const mirror = s.queuedMessages.find((q) => q.sessionId === sessionId && !q.message);
       if (mirror) {
         s.removeQueuedMessage(mirror.id);
-        void handleSendMessageRef.current(mirror.text, sessionId, {
-          refTabs: mirror.refTabs ?? [],
-          pickedElements: mirror.pickedElements ?? [],
+        void handleSendMessageRef.current(mirror.text, sessionId, mirror.images, {
+          files: mirror.files,
+          frozen: {
+            refTabs: mirror.refTabs ?? [],
+            pickedElements: mirror.pickedElements ?? [],
+          },
         });
       }
       // 无队列也无降级条目:无事可做(store.queuedMessages 是展示镜像而非执行器)
@@ -245,7 +275,7 @@ export function useChatTurn(params: {
   }, [isCompacting, compactingSessionId, dispatchQueueFor]);
 
   /**
-   * 空闲窗口消费原生队列:Agent 已 idle 但 followUp 队列非空(压缩/门控结束后滞留)时,
+   * 空闲窗口消费原生队列:Agent 已 idle 但 steering 队列非空(压缩/门控结束后滞留)时,
    * 用 continueAgentTurn 启动一轮 run 把队列排空(与 executeTurn 同一套落盘/守卫时序)。
    */
   const runContinueTurn = useCallback(
@@ -498,9 +528,14 @@ export function useChatTurn(params: {
   // AI Chat & Agent Loop (新消息发送入口;targetSessionId = 跨会话队列出队的归属会话,
   // 后台发送不切换当前视图)
   const handleSendMessage = useCallback(
-    async (userText: string, targetSessionId?: string, frozen?: FrozenPayload) => {
+    async (userText: string, targetSessionId?: string, images?: DraftImage[], options?: SendMessageOptions) => {
+      const frozen = options?.frozen;
+      const preserveDraft = options?.preserveDraft === true || Boolean(frozen);
       const trimmed = userText.trim();
-      if (!trimmed) return;
+      const attachments = images?.slice(0, MAX_DRAFT_IMAGES);
+      const attachedFiles = options?.files?.slice(0, MAX_DRAFT_FILES);
+      const resolved = resolveOutgoingAttachments(trimmed, attachments, attachedFiles);
+      if (!resolved.text.trim() && !resolved.images.length && !resolved.files.length) return;
 
       const store = useAppStore.getState();
 
@@ -518,7 +553,7 @@ export function useChatTurn(params: {
       }
       if (!target) {
         // 同步登记(渲染可见),持久化 activeSessionId 在领取执行权之后
-        target = createSession(titleFromText(trimmed));
+        target = createSession(titleFromText(resolved.text));
         useAppStore.getState().setSessions([target, ...useAppStore.getState().sessions]);
         useAppStore.getState().setActiveSessionId(target.id);
       }
@@ -530,7 +565,7 @@ export function useChatTurn(params: {
         const ownerSession = store.sessions.find((s) => s.id === owner);
         const draftAtEnqueue = ownerSession?.draft ?? EMPTY_DRAFT;
         // 构造完整 user 消息(含 refs 块,与直发同一表示)后入 Agent 原生队列:
-        // run 内自动消费(followUp 在 agent 本要停止时轮询);run 已结束时由出队器 continue 消费
+        // 引导消息在当前轮结束后注入，run 已结束时由出队器 continue 消费
         const snapTabs = frozen
           ? frozen.refTabs
           : draftAtEnqueue.pageContextEnabled === false
@@ -567,28 +602,30 @@ export function useChatTurn(params: {
         if (!useAppStore.getState().sessions.some((s) => s.id === owner)) {
           return;
         }
-        const queuedMessage = createUserMessage(trimmed, queuedRefs);
+        const queuedMessage = createUserMessage(resolved.text, queuedRefs, resolved.images, resolved.files);
         const queueId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const ownerAgent = sessionAgentFor(owner);
         // 目标会话忙 ⇒ 其 Agent 必已存在(有 run/门控/压缩都源于先前的 turn);
         // 无实例属异常路径(恢复导入后挂起门控):降级入镜像等待 Agent 重建后由出队器补发,不丢消息 (R15: 同步入镜像供 prepareNextTurn 白名单计算)
         if (ownerAgent) {
-          enqueueSessionFollowUp(owner, queuedMessage);
+          enqueueSessionSteering(owner, queuedMessage);
         }
         store.enqueueMessage({
           id: queueId,
           sessionId: owner,
-          text: trimmed,
+          // 降级出队需要草稿 id 标记，才能按原位置重新绑定附件。
+          text: ownerAgent ? resolved.text : trimmed,
           message: ownerAgent ? queuedMessage : undefined,
           refTabs: [...snapTabs],
           pickedElements: [...snapElements],
+          ...(!ownerAgent && attachments?.length ? { images: attachments } : {}),
+          ...(!ownerAgent && attachedFiles?.length ? { files: attachedFiles } : {}),
         });
         if (import.meta.env.DEV && !ownerAgent) {
           console.warn(`[turn] busy enqueue without Agent instance (session ${owner}) — queued for re-dispatch`);
         }
-        if (!frozen && owner === useAppStore.getState().activeSessionId) {
-          // 元素引用随该条消息消费(与直发路径一致);refTabs 保留为会话上下文
-          useAppStore.getState().patchActiveDraft((d) => ({ ...d, pickedElements: [] }));
+        if (!preserveDraft) {
+          useAppStore.getState().patchDraftOf(owner, (d) => clearSentDraft(d, resolved.images, attachedFiles));
         }
         if (import.meta.env.DEV) {
           console.log(`[turn] enqueue message -> session ${owner}: "${trimmed.slice(0, 30)}..."`);
@@ -658,7 +695,7 @@ export function useChatTurn(params: {
           }));
           pageRefs = { tabs, elements };
         }
-        const userMessage = createUserMessage(trimmed, pageRefs);
+        const userMessage = createUserMessage(resolved.text, pageRefs, resolved.images, resolved.files);
         const messagesWithUser: ChatMessage[] = [...session.messages, userMessage];
 
         // 先落盘用户消息,长对话中断也不丢;发送即清空该会话草稿
@@ -666,7 +703,7 @@ export function useChatTurn(params: {
           session.customTitle
             ? session.title
             : isFirstMessage
-              ? titleFromText(trimmed)
+              ? titleFromText(resolved.text)
               : session.title;
 
         // 提交基于「最新」目标会话(await 期间用户可能已切回编辑草稿):只覆盖消息与必要字段。
@@ -684,7 +721,9 @@ export function useChatTurn(params: {
           // 发送后保留 refTabs(决策 13 修订);frozen(队列出队)= 用户后来编辑的草稿原样保留
           // 保留 base.draft 的其余字段(refTabs 跨消息存活;pageContextEnabled = 本会话开关,
           // 不能因一次发送就复位成"开"——那会让"删掉最后一个引用 = 关闭本会话引用"失效)
-          draft: frozen ? (base.draft ?? EMPTY_DRAFT) : draftAfterSend(base.draft ?? EMPTY_DRAFT),
+          draft: preserveDraft
+            ? (base.draft ?? EMPTY_DRAFT)
+            : clearSentDraft(base.draft ?? EMPTY_DRAFT, resolved.images, attachedFiles),
           updatedAt: Date.now(),
         };
         // 原子 upsert:新建会话不在列表时插入(只 map 会丢掉刚创建的首轮会话)
@@ -721,7 +760,6 @@ export function useChatTurn(params: {
   const handleEditResend = useCallback(
     async (messageTimestamp: number, newText: string) => {
       const trimmed = newText.trim();
-      if (!trimmed) return;
 
       const store = useAppStore.getState();
       const session = selectCurrentSession(store);
@@ -750,12 +788,15 @@ export function useChatTurn(params: {
       );
       if (targetIndex === -1) return;
       const targetMessage = session.messages[targetIndex] as UserMessage;
+      const images = userMessageImages(targetMessage);
+      const originalFiles = parseAttachedFiles(targetMessage.content);
+      if (!trimmed && !images.length && !originalFiles.length) return;
 
       // 2. 从原 content 提取 refs 块 (lib/pageRefs parsePageRefs)
       const originalRefs = parsePageRefs(targetMessage.content);
 
       // 3. 重建用户消息 (引用保留, 时间戳更新为当前时刻)
-      const userMessage = createUserMessage(trimmed, originalRefs ?? undefined);
+      const userMessage = createUserMessage(trimmed, originalRefs ?? undefined, images, originalFiles);
 
       // 4. 截断: 保留该消息之前的所有历史, 丢弃该消息及之后的所有消息
       const historyBeforeUser = session.messages.slice(0, targetIndex);
@@ -849,7 +890,7 @@ export function useChatTurn(params: {
     const sid = sessionId ?? useAppStore.getState().activeSessionId;
     if (!sid) return;
     runtimeFor(sid).abort();
-    // Agent.abort() 不清队列:残留的 steering/followUp 会在下一次 run 的初始轮询/停止点
+    // Agent.abort() 不清队列:残留的 steering 会在下一次 run 的轮询中
     // 被注入(陈旧乱序)——停止时一并清空并同步 UI 镜像 (R15)
     clearSessionQueue(sid);
     useAppStore.getState().removeQueuedMessagesForSession(sid);

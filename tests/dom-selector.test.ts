@@ -6,7 +6,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitSelectorSegments } from '../lib/domSelector';
+import { parseSelectorSteps, splitSelectorGroups, splitSelectorSegments } from '../lib/domSelector';
 
 test('常规后代选择器按空白切分', () => {
   assert.deepEqual(splitSelectorSegments('#host p'), ['#host', 'p']);
@@ -39,6 +39,23 @@ test('括号内的空格不切(:is/:not/:nth-child 的参数)', () => {
 
 test('转义引号不误判引号状态', () => {
   assert.deepEqual(splitSelectorSegments('[data-x="a\\" b"] span'), ['[data-x="a\\" b"]', 'span']);
+});
+
+test('selector groups split only on top-level, unescaped commas', () => {
+  assert.deepEqual(splitSelectorGroups(' , :is(.a, .b), [title="x,y"], .x\\,y, .tail\\  '), [
+    ':is(.a, .b)', '[title="x,y"]', '.x\\,y', '.tail\\ ',
+  ]);
+});
+
+test('selector steps preserve mixed combinators and nested or escaped characters', () => {
+  assert.deepEqual(parseSelectorSteps(' #host > .a+.b ~ :is(.c, .d) [title="a\\" > b"] .x\\+y '), [
+    { combinator: null, selector: '#host' },
+    { combinator: '>', selector: '.a' },
+    { combinator: '+', selector: '.b' },
+    { combinator: '~', selector: ':is(.c, .d)' },
+    { combinator: ' ', selector: '[title="a\\" > b"]' },
+    { combinator: ' ', selector: '.x\\+y' },
+  ]);
 });
 
 test('切分结果可直接交给 querySelector 解析(引号闭合)', () => {

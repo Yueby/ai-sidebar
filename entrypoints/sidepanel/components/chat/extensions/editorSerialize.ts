@@ -1,6 +1,7 @@
 import type { Editor } from '@tiptap/core';
-import type { PickedElement } from '@/lib/types';
+import type { DraftFile, DraftImage, PickedElement } from '@/lib/types';
 import { elementChipLabel } from '@/lib/elementLabel';
+import { escapeXmlAttr, parseAttachedFileTag, parseAttachedImageTag, serializeDraftFileBlock, serializeDraftImageBlock } from '@/lib/attachments';
 import type { InlineBadgeAttrs } from './InlineBadge';
 
 /**
@@ -31,6 +32,8 @@ export interface ExtractedEditorState {
   text: string;
   /** 文本内出现的元素标记号集合(诊断/归一化预留) */
   elementIds: Set<number>;
+  imageIds: Set<string>;
+  fileIds: Set<string>;
 }
 
 function extractFromNode(node: unknown, state: ExtractedEditorState): void {
@@ -39,7 +42,7 @@ function extractFromNode(node: unknown, state: ExtractedEditorState): void {
     type?: string;
     text?: string;
     content?: unknown[];
-    attrs?: { serialized?: string; elementId?: number };
+    attrs?: Partial<InlineBadgeAttrs>;
   };
   if (n.type === 'text') {
     state.text += n.text || '';
@@ -53,6 +56,10 @@ function extractFromNode(node: unknown, state: ExtractedEditorState): void {
     if (n.attrs) {
       const id = Number(n.attrs.elementId);
       if (Number.isFinite(id) && id > 0) state.elementIds.add(id);
+      if (n.attrs.attachmentId) {
+        if (n.attrs.badgeType === 'image') state.imageIds.add(n.attrs.attachmentId);
+        if (n.attrs.badgeType === 'file') state.fileIds.add(n.attrs.attachmentId);
+      }
       state.text += n.attrs.serialized || '';
     }
     return;
@@ -64,7 +71,9 @@ function extractFromNode(node: unknown, state: ExtractedEditorState): void {
 }
 
 export function extractEditorState(editor: Editor | null): ExtractedEditorState {
-  const state: ExtractedEditorState = { text: '', elementIds: new Set<number>() };
+  const state: ExtractedEditorState = {
+    text: '', elementIds: new Set(), imageIds: new Set(), fileIds: new Set(),
+  };
   if (!editor) return state;
   extractFromNode(editor.getJSON(), state);
   state.text = state.text.replace(/\n$/, '');
@@ -84,6 +93,8 @@ export function buildBadgeAttrs(element: PickedElement): InlineBadgeAttrs {
   return {
     badgeType: 'element',
     ...core,
+    attachmentId: '',
+    fileSize: 0,
     serialized: serializePickedElementBlock(core),
   };
 }
@@ -99,12 +110,76 @@ export function isSingleUrlText(text: string): boolean {
 export function buildUrlBadgeAttrs(url: string): InlineBadgeAttrs {
   const label = url.replace(/^https?:\/\//, '').replace(/\/+$/, '');
   return {
+    ...nonElementBadge,
     badgeType: 'url',
-    elementId: 0,
-    tabId: 0,
-    selector: '',
-    tagName: '',
     label,
     serialized: `[url: ${label}]`,
   };
+}
+
+const nonElementBadge = { elementId: 0, tabId: 0, selector: '', tagName: '', attachmentId: '', fileSize: 0 };
+
+export function buildImageBadgeAttrs(img: Pick<DraftImage, 'id' | 'name'>, fallbackLabel = ''): InlineBadgeAttrs {
+  const label = img.name || fallbackLabel;
+  return {
+    ...nonElementBadge,
+    badgeType: 'image',
+    attachmentId: img.id,
+    label,
+    serialized: serializeDraftImageBlock({ id: img.id, name: label }),
+  };
+}
+
+export function buildFileBadgeAttrs(file: Pick<DraftFile, 'id' | 'name' | 'size'>): InlineBadgeAttrs {
+  return {
+    ...nonElementBadge,
+    badgeType: 'file',
+    attachmentId: file.id,
+    fileSize: file.size,
+    label: file.name,
+    serialized: serializeDraftFileBlock(file),
+  };
+}
+
+export function prepareDraftContentForEditor(
+  draftInput: string,
+  draftImages: readonly DraftImage[] = [],
+  draftFiles: readonly DraftFile[] = [],
+): string {
+  const input = draftInput.replace(/[ \t]*\[(?:element|元素):\d+\]/g, '');
+  const imageIds = new Set<string>();
+  const fileIds = new Set<string>();
+  const toHtml = (tag: string, name: string) => tag.replace(/\s*\/>$/, `></${name}>`);
+  const toHtmlText = (text: string) => escapeXmlAttr(text).replace(/\r\n?|\n/g, '</p><p>');
+  // HTML parsers require closing tags for custom elements. Escape ordinary draft text before setContent.
+  const markers = /<picked-element elementId="\d+" tabId="-?\d+" selector="[^"<>]*" tagName="[^"<>]*" label="[^"<>]*"\s*\/>|<attached-(?:image|file)(?=[\s/>])[^>]*>|\[url:\s*([^\]\r\n]+)\]/g;
+  let html = '';
+  let end = 0;
+  for (const match of input.matchAll(markers)) {
+    const [marker, url] = match;
+    html += toHtmlText(input.slice(end, match.index));
+    end = match.index + marker.length;
+    const image = parseAttachedImageTag(marker);
+    const file = parseAttachedFileTag(marker);
+    if (url !== undefined) {
+      html += `<url-ref label="${escapeXmlAttr(url)}"></url-ref>`;
+    } else if (image?.id) {
+      imageIds.add(image.id);
+      html += toHtml(serializeDraftImageBlock({ id: image.id, name: image.name }), 'attached-image');
+    } else if (file?.id) {
+      fileIds.add(file.id);
+      html += toHtml(serializeDraftFileBlock({ id: file.id, name: file.name, size: file.size ?? 0 }), 'attached-file');
+    } else if (marker.startsWith('<picked-element ')) {
+      html += toHtml(marker, 'picked-element');
+    } else {
+      html += toHtmlText(marker);
+    }
+  }
+  html += toHtmlText(input.slice(end));
+  const extra = [
+    ...draftImages.filter((image) => !imageIds.has(image.id)).map((image) => toHtml(serializeDraftImageBlock(image), 'attached-image')),
+    ...draftFiles.filter((file) => !fileIds.has(file.id)).map((file) => toHtml(serializeDraftFileBlock(file), 'attached-file')),
+  ];
+  if (extra.length) html += (input && !/\s$/.test(input) ? ' ' : '') + extra.join(' ');
+  return html ? `<p>${html}</p>` : '';
 }

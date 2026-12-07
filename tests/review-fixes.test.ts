@@ -17,7 +17,7 @@ import {
 } from '../lib/gate';
 import {
   runAgentTurn, setAgentOverrides, setAgentEventSink, sessionAgentFor, disposeAllSessionAgents,
-  enqueueSessionFollowUp, cancelQueuedMessage,
+  enqueueSessionSteering, cancelQueuedMessage,
 } from '../lib/agent';
 import { createUserMessage, messageText } from '../lib/storage';
 import type { ProviderConfig, SessionApprovalMode } from '../lib/types';
@@ -147,8 +147,8 @@ test('cancelQueuedMessage:已被 drain、尚未入转录的消息不会被重排
   });
   await started;
   assert.ok(sessionAgentFor('q-drain'));
-  enqueueSessionFollowUp('q-drain', a);
-  enqueueSessionFollowUp('q-drain', b);
+  enqueueSessionSteering('q-drain', a);
+  enqueueSessionSteering('q-drain', b);
   release();
   const result = await run;
 

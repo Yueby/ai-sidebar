@@ -1,5 +1,5 @@
 /**
- * E02 回归:排队 follow-up 的工具白名单只授权「本轮真正被注入的那一条」。
+ * E02 回归:steering 的工具白名单只授权「本轮真正被注入的那一条」。
  *
  * 原缺陷:prepareNextTurn 每轮 union 全部 pending —— 工具循环里还没消费的消息、
  * one-at-a-time 队列里的第二条,都把它们的 tab 提前开进了 read/execute 白名单。
@@ -17,7 +17,7 @@ import {
   runAgentTurn,
   setAgentOverrides,
   disposeAllSessionAgents,
-  enqueueSessionFollowUp,
+  enqueueSessionSteering,
   cancelQueuedMessage,
 } from '../lib/agent';
 import { createUserMessage, messageText } from '../lib/storage';
@@ -45,7 +45,7 @@ const baseOptions = (sessionId: string, userMessage: ChatMessage) => ({
 const toolCallTurn = () =>
   fauxAssistantMessage([{ type: 'toolCall', id: 'call-1', name: 'demo_tool', arguments: {} }]);
 
-/** 输出被 token 上限截断的工具轮:安装版 loop 仍要跑一轮工具修复,尚未 drain follow-up */
+/** 输出被 token 上限截断的工具轮仍会进入修复轮 */
 const truncatedToolCallTurn = () =>
   fauxAssistantMessage([{ type: 'toolCall', id: 'call-2', name: 'demo_tool', arguments: {} }], {
     stopReason: 'length',
@@ -53,7 +53,7 @@ const truncatedToolCallTurn = () =>
 
 /**
  * 注册 faux + 一个执行期可闸停的工具:工具 execute 挂起 = loop 还没 prepare 下一轮,
- * 测试可在这个窗口里入队/取消 follow-up(真实 loop 时序,不读 Agent 私有队列)。
+ * 测试可在这个窗口里入队/取消引导消息(真实 loop 时序,不读 Agent 私有队列)。
  */
 function installGatedFaux(seen: string[][]): { toolStarted: Promise<void>; releaseTool: () => void } {
   let started: (() => void) | null = null;
@@ -92,27 +92,32 @@ test.afterEach(() => {
   disposeAllSessionAgents();
 });
 
-test('E02:工具循环的 prepare 不授权尚未注入的排队消息(消费轮才授权)', async () => {
+test('E02:工具执行期间排队的引导消息在紧接的工具轮注入并授权', async () => {
   const seen: string[][] = [];
   const { toolStarted, releaseTool } = installGatedFaux(seen);
-  faux.setResponses([toolCallTurn(), fauxAssistantMessage('reply-2'), fauxAssistantMessage('reply-3')]);
+  const modelInputs: string[][] = [];
+  faux.setResponses([
+    toolCallTurn(),
+    (context) => {
+      modelInputs.push(context.messages.map(messageText));
+      return fauxAssistantMessage('reply-2');
+    },
+  ]);
 
   const run = runAgentTurn({ ...baseOptions('e02-toolloop', createUserMessage('first')), history: [] });
   await toolStarted;
-  enqueueSessionFollowUp('e02-toolloop', createUserMessage('queued-refs'));
+  enqueueSessionSteering('e02-toolloop', createUserMessage('queued-refs'));
   releaseTool();
-  await run;
+  const result = await run;
 
   const toolLoopBuild = seen.findIndex((texts) => texts.some((t) => t.includes('tool-ok')));
   assert.ok(toolLoopBuild >= 0, `工具轮必须有白名单构建(实际:${JSON.stringify(seen)})`);
   assert.ok(
-    !seen[toolLoopBuild]!.some((t) => t.includes('queued-refs')),
-    `工具循环里未注入的排队消息不得提前授权(实际:${JSON.stringify(seen)})`,
+    seen[toolLoopBuild]!.includes('queued-refs'),
+    `紧接工具结果的请求必须授权引导消息(实际:${JSON.stringify(seen)})`,
   );
-  assert.ok(
-    seen.some((texts) => texts.some((t) => t.includes('queued-refs'))),
-    `排队消息被消费的那轮必须授权(实际:${JSON.stringify(seen)})`,
-  );
+  assert.deepEqual(modelInputs, [['first', '', 'tool-ok', 'queued-refs']]);
+  assert.deepEqual(result.messages.slice(-2).map(messageText), ['queued-refs', 'reply-2']);
 });
 
 test('E02:one-at-a-time 队列只授权第一条,第二条等它自己那轮', async () => {
@@ -122,8 +127,8 @@ test('E02:one-at-a-time 队列只授权第一条,第二条等它自己那轮', a
 
   const run = runAgentTurn({ ...baseOptions('e02-oneat', createUserMessage('first')), history: [] });
   await toolStarted;
-  enqueueSessionFollowUp('e02-oneat', createUserMessage('q1'));
-  enqueueSessionFollowUp('e02-oneat', createUserMessage('q2'));
+  enqueueSessionSteering('e02-oneat', createUserMessage('q1'));
+  enqueueSessionSteering('e02-oneat', createUserMessage('q2'));
   releaseTool();
   await run;
 
@@ -134,12 +139,12 @@ test('E02:one-at-a-time 队列只授权第一条,第二条等它自己那轮', a
     `q2 同轮不得提前授权(实际:${JSON.stringify(seen[firstAuth])})`,
   );
   assert.ok(
-    seen.some((texts) => texts.some((t) => t.includes('q2'))),
+    seen[firstAuth + 1]?.includes('q2'),
     `q2 在它自己那轮必须授权(实际:${JSON.stringify(seen)})`,
   );
 });
 
-test('E02:取消排队的消息后不再出现在白名单', async () => {
+test('E02:取消排队的消息后不再出现在白名单或转录中', async () => {
   const seen: string[][] = [];
   const { toolStarted, releaseTool } = installGatedFaux(seen);
   faux.setResponses([toolCallTurn(), fauxAssistantMessage('reply-2')]);
@@ -147,41 +152,37 @@ test('E02:取消排队的消息后不再出现在白名单', async () => {
   const run = runAgentTurn({ ...baseOptions('e02-cancel', createUserMessage('first')), history: [] });
   await toolStarted;
   const queued = createUserMessage('cancelled-refs');
-  enqueueSessionFollowUp('e02-cancel', queued);
+  enqueueSessionSteering('e02-cancel', queued);
   assert.equal(cancelQueuedMessage('e02-cancel', queued), true, '目标应被取消');
   releaseTool();
-  await run;
+  const result = await run;
 
   assert.ok(
     !seen.some((texts) => texts.some((t) => t.includes('cancelled-refs'))),
     `取消后不得出现在白名单(实际:${JSON.stringify(seen)})`,
   );
+  assert.ok(!result.messages.map(messageText).includes('cancelled-refs'));
 });
 
-test('E02:length 截断的工具轮不得提前授权(仍要跑工具修复轮,消费轮才授权)', async () => {
+test('E02:length 截断的工具轮结束后立即注入并授权引导消息', async () => {
   const seen: string[][] = [];
-  const { toolStarted, releaseTool } = installGatedFaux(seen);
+  installGatedFaux(seen);
   faux.setResponses([
-    toolCallTurn(),
-    truncatedToolCallTurn(),
+    () => {
+      enqueueSessionSteering('e02-length', createUserMessage('queued-refs'));
+      return truncatedToolCallTurn();
+    },
     fauxAssistantMessage('reply-2'),
-    fauxAssistantMessage('reply-3'),
   ]);
 
   const run = runAgentTurn({ ...baseOptions('e02-length', createUserMessage('first')), history: [] });
-  await toolStarted;
-  enqueueSessionFollowUp('e02-length', createUserMessage('queued-refs'));
-  releaseTool();
-  await run;
+  const result = await run;
 
   const repairBuild = seen.find((texts) => texts.some((t) => t.includes('was not executed')));
   assert.ok(repairBuild, `必须有截断后的工具修复轮(实际:${JSON.stringify(seen)})`);
   assert.ok(
-    !repairBuild!.some((t) => t.includes('queued-refs')),
-    `修复轮的 prepare 不得提前授权(实际:${JSON.stringify(repairBuild)})`,
+    repairBuild.includes('queued-refs'),
+    `截断后的修复轮必须授权引导消息(实际:${JSON.stringify(repairBuild)})`,
   );
-  assert.ok(
-    seen.some((texts) => texts.some((t) => t.includes('queued-refs'))),
-    `真正 drain 的消费轮必须授权(实际:${JSON.stringify(seen)})`,
-  );
+  assert.deepEqual(result.messages.slice(-2).map(messageText), ['queued-refs', 'reply-2']);
 });

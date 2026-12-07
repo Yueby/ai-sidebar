@@ -20,6 +20,7 @@ import { localDate, utcOffsetLabel, weekdayName } from './tools/time';
 import { getTools } from './tools/registry';
 import { getAgentOpenedTabs } from './pageContext';
 import { collectPageRefs, PAGE_REFS_TAG, parsePageRefs, renderPageRefsBlock } from './pageRefs';
+import { expandAttachedFilesForLlm } from './attachments';
 import { renderSkillsCatalog } from './skillFormat';
 import { listSkills } from './skillStore';
 import { clearAllLoadedSkills, clearLoadedSkills, markSkillsInText } from './skillRuntime';
@@ -33,14 +34,34 @@ export type { AgentEvent } from '@earendil-works/pi-agent-core';
  * <picked-element …/> 块内联承载,元数据仅存储层/UI 需要,块内只留 tabs);
  * 无块/无元素的纯文本消息原样返回(保持引用稳定,避免无谓副本)。
  */
-function toLlmMessage(m: ChatMessage): ChatMessage {
-  if (m.role !== 'user' || typeof m.content !== 'string') return m;
-  const blockStart = m.content.indexOf(`<${PAGE_REFS_TAG}>`);
-  if (blockStart < 0) return m;
-  const refs = parsePageRefs(m.content);
-  if (!refs || refs.elements.length === 0) return m;
-  const text = m.content.slice(0, blockStart).replace(/\n+$/, '');
-  return { ...m, content: text + renderPageRefsBlock({ tabs: refs.tabs, elements: [] }) };
+function stripReferenceElements(content: string): string {
+  const blockStart = content.indexOf(`<${PAGE_REFS_TAG}>\n`);
+  if (blockStart < 0) return content;
+  const refs = parsePageRefs(content);
+  if (!refs?.elements.length) return content;
+  const text = content.slice(0, blockStart).replace(/\n+$/, '');
+  return text + renderPageRefsBlock({ tabs: refs.tabs, elements: [] });
+}
+
+export function toLlmMessage(m: ChatMessage, canUseImage = true): ChatMessage {
+  if (m.role !== 'user') return m;
+  if (typeof m.content === 'string') {
+    const content = expandAttachedFilesForLlm(stripReferenceElements(m.content));
+    return content === m.content ? m : { ...m, content };
+  }
+
+  const original = m.content;
+  const content = original.map((block): Exclude<UserMessage['content'], string>[number] => {
+    if (block.type === 'text') {
+      const text = expandAttachedFilesForLlm(stripReferenceElements(block.text));
+      return text === block.text ? block : { ...block, text };
+    }
+    return canUseImage ? block : {
+      type: 'text',
+      text: '[Attached image omitted because the selected model does not support image input.]',
+    };
+  });
+  return content.every((block, index) => block === original[index]) ? m : { ...m, content };
 }
 
 const API_IMPLEMENTATIONS = {
@@ -114,6 +135,8 @@ export function buildSystemPrompt(
     'User messages may carry a <page-refs> block — the browser context referenced at send time:',
     '- tabs lists referenced tabs; tabId is the read handle; focused = the tab the user is currently viewing (ambient context, not the referent). The focused tab may or may not be relevant to the request — read or act on it only when the request relates to it.',
     "- <picked-element …> blocks in message text mark an element the user deliberately picked; their attributes (tabId/selector) are the handle — call read_element with them to read the element's content when your answer needs it. Full-page content is read via read_page.",
+    '- <attached-image index="N" name="..."/> in message text refers to the N-th attached image in this message.',
+    '- <attached-file index="N" name="..."/> in message text refers to the matching <attached-file-content index="N"> block appended to the message.',
     '- Inline tokens like [url: example.com] are URLs the user pasted as references — self-describing; treat them as plain links, not element markers.',
     '- Tool results are live and win over the block metadata when they conflict.',
   );
@@ -232,30 +255,29 @@ const sessionAgents = new Map<string, SessionAgentEntry>();
 let agentEpoch = 0;
 
 /**
- * follow-up 队列镜像(桥接层)。安装版的 Agent 没有 peek / 逐条删除 API,只有
- * followUp/clearFollowUpQueue/clearAllQueues,因此需要一份入队顺序镜像来:
- * ① 逐条取消时保留其余消息 FIFO(clearFollowUpQueue + 按原顺序重排剩余,不丢其他消息);
+ * steering 队列镜像(桥接层)。安装版的 Agent 没有 peek / 逐条删除 API,因此需要一份入队顺序镜像来:
+ * ① 逐条取消时保留其余消息 FIFO(clearSteeringQueue + 按原顺序重排剩余,不丢其他消息);
  * ② prepareNextTurn 把"即将被消费的排队消息"并入工具白名单(refs 不再滞后一轮)。
  * 已消费的消息(message_end 后进入 agent.state.messages)由对象身份识别并剔除。
  */
-const queuedFollowUps = new Map<string, ChatMessage[]>();
+const queuedSteerings = new Map<string, ChatMessage[]>();
 
 /**
  * 已被 loop 从 Agent 队列 drain、但尚未 message_end 进入转录的排队消息。
  * 这段窗口里镜像仍含该消息而 Agent 队列已不含:此时若按镜像重建队列会把它重新入队、重复发送。
  * 在 prepareNextTurn(drain 之后、注入之前的唯一可观测点)标记,取消/重排一律把它当作已消费。
  */
-const drainedFollowUps = new WeakSet<ChatMessage>();
+const drainedSteerings = new WeakSet<ChatMessage>();
 
-/** 尚未进入转录的排队 follow-up(按入队顺序;顺带剔除已消费项) */
+/** 尚未进入转录的引导消息(按入队顺序;顺带剔除已消费项) */
 function pendingQueuedFor(sessionId: string, agent: Agent): ChatMessage[] {
-  const list = queuedFollowUps.get(sessionId);
+  const list = queuedSteerings.get(sessionId);
   if (!list || list.length === 0) return [];
   const inTranscript = new Set<unknown>(agent.state.messages as ChatMessage[]);
   const pending = list.filter((m) => !inTranscript.has(m));
   if (pending.length !== list.length) {
-    if (pending.length === 0) queuedFollowUps.delete(sessionId);
-    else queuedFollowUps.set(sessionId, pending);
+    if (pending.length === 0) queuedSteerings.delete(sessionId);
+    else queuedSteerings.set(sessionId, pending);
   }
   return pending;
 }
@@ -263,64 +285,50 @@ function pendingQueuedFor(sessionId: string, agent: Agent): ChatMessage[] {
 /**
  * 本轮会真正被注入的那一条排队消息(one-at-a-time 下至多一条)。
  *
- * agent-loop 时序:turn 结束 → getFollowUpMessages 从队列 **drain 一条** → 下轮 inner loop
- * 顶部 prepareNextTurnWithContext → 注入该条 → 请求。因此:
- * - 工具循环继续(本轮 assistant 带 toolCall、且非 length 截断)→ 队列未被 drain → 不授权;
- * - 本轮无工具调用 → inner loop 退出 → 恰好 drain 一条 → 授权队首。
- * 其余排队消息仍在队列里,必须等它们各自被 drain 的那一轮才授权(不再 union 全部 pending)。
+ * 工具轮和文本轮结束后,loop 都会先从 steering 队列取一条,再准备下一轮。
+ * 其余排队消息等各自被取出时再授权。
  */
-function nextInjectedQueued(
-  context: PrepareNextTurnContext,
-  pending: readonly ChatMessage[],
-): ChatMessage | undefined {
-  if (pending.length === 0) return undefined;
-  const completed = context.message;
-  const hasToolCalls = completed.content.some((block) => block.type === 'toolCall');
-  // 凡是带 toolCall 的轮都不授权:安装版 loop 对 length 截断的工具轮跑
-  // failToolCallsFromTruncatedMessage(terminate:false)→ hasMoreToolCalls 仍为 true →
-  // 还要跑一轮工具修复,尚未到 getFollowUpMessages 的 drain 点。
-  if (hasToolCalls) return undefined;
+function nextInjectedQueued(pending: readonly ChatMessage[]): ChatMessage | undefined {
   return pending[0];
 }
 
 /**
- * 入队一条 follow-up(桥接层唯一入口):agent.followUp + 登记镜像。
- * 调用方应从 agent.followUp 改为本函数,否则镜像为空,逐条取消与 R15 白名单均不生效。
+ * 入队一条引导消息并登记镜像,供逐条取消和工具白名单使用。
  */
-export function enqueueSessionFollowUp(sessionId: string, message: ChatMessage): void {
+export function enqueueSessionSteering(sessionId: string, message: ChatMessage): void {
   const agent = sessionAgents.get(sessionId)?.agent;
   if (!agent) return;
-  agent.followUp(message);
-  const list = queuedFollowUps.get(sessionId) ?? [];
+  agent.steer(message);
+  const list = queuedSteerings.get(sessionId) ?? [];
   list.push(message);
-  queuedFollowUps.set(sessionId, list);
+  queuedSteerings.set(sessionId, list);
 }
 
 /**
- * 取消队列中的**一条**消息:清空 followUp 队列后按原顺序重排剩余未消费消息 ——
+ * 取消队列中的**一条**消息:清空 steering 队列后按原顺序重排剩余未消费消息 ——
  * 保留其余消息 FIFO,不消费已消费的消息(已在转录里的不算取消)。
  * 返回是否找到并取消了目标。
  */
 export function cancelQueuedMessage(sessionId: string, message: ChatMessage): boolean {
   const agent = sessionAgents.get(sessionId)?.agent;
-  const list = queuedFollowUps.get(sessionId) ?? [];
+  const list = queuedSteerings.get(sessionId) ?? [];
   if (!agent) return false;
   const inTranscript = new Set<unknown>(agent.state.messages as ChatMessage[]);
   const target = list.find((m) => m === message);
   // 目标不存在或已被消费:不动队列(否则会把已消费消息当待取消项混淆)
-  if (!target || inTranscript.has(target) || drainedFollowUps.has(target)) return false;
-  const remaining = list.filter((m) => m !== message && !inTranscript.has(m) && !drainedFollowUps.has(m));
-  agent.clearFollowUpQueue();
-  for (const m of remaining) agent.followUp(m);
-  if (remaining.length === 0) queuedFollowUps.delete(sessionId);
-  else queuedFollowUps.set(sessionId, remaining);
+  if (!target || inTranscript.has(target) || drainedSteerings.has(target)) return false;
+  const remaining = list.filter((m) => m !== message && !inTranscript.has(m) && !drainedSteerings.has(m));
+  agent.clearSteeringQueue();
+  for (const m of remaining) agent.steer(m);
+  if (remaining.length === 0) queuedSteerings.delete(sessionId);
+  else queuedSteerings.set(sessionId, remaining);
   return true;
 }
 
 /** 清空某会话的全部队列(停止生成/删除会话):清 Agent 队列并丢弃镜像 */
 export function clearSessionQueue(sessionId: string): void {
   sessionAgents.get(sessionId)?.agent.clearAllQueues();
-  queuedFollowUps.delete(sessionId);
+  queuedSteerings.delete(sessionId);
 }
 
 /** 取消息的纯文本(text 块拼接;用于扫描 <skill_content> 标记) */
@@ -480,8 +488,6 @@ function ensureSessionAgent(options: RunAgentOptions): Agent {
     ? async (msgs: Parameters<NonNullable<Agent['transformContext']>>[0]) =>
         effectiveMessages(msgs as ChatMessage[], options.compaction) as AgentMessage[]
     : undefined;
-  const convertToLlm = (msgs: Parameters<NonNullable<Agent['convertToLlm']>>[0]) =>
-    msgs.map((m) => toLlmMessage(m as ChatMessage));
   // 每轮请求前刷新上下文:工具白名单用**本轮实际注入后的转录**重算。
   // 权威上下文 = agent-loop 传给 prepareNextTurnWithContext 的已完成 turn 上下文;不是镜像。
   // messages 传副本:loop 会向该数组 push 注入消息,不能与 Agent 内部转录共用引用。
@@ -492,8 +498,8 @@ function ensureSessionAgent(options: RunAgentOptions): Agent {
       // R15:排队消息在本轮被消费时,其 refs 必须在**该轮**白名单里(否则 read_page/read_element 会拒),
       // 但只允许「本轮确实会被注入的那一条」(one-at-a-time);未注入的排队消息不得提前授权。
       const queued = sid ? pendingQueuedFor(sid, target) : [];
-      const injected = nextInjectedQueued(context, queued);
-      if (injected) drainedFollowUps.add(injected);
+      const injected = nextInjectedQueued(queued);
+      if (injected) drainedSteerings.add(injected);
       const whitelistSource = injected ? [...loopMessages, injected] : loopMessages;
       const rebuilt = buildAgentInputs(options, whitelistSource);
       return {
@@ -524,7 +530,7 @@ function ensureSessionAgent(options: RunAgentOptions): Agent {
     if (options.history) agent.state.messages = options.history;
     return agent;
   }
-  const agent = new Agent({
+  const agent: Agent = new Agent({
     initialState: {
       systemPrompt,
       model,
@@ -534,10 +540,12 @@ function ensureSessionAgent(options: RunAgentOptions): Agent {
       messages: transcript,
     },
     streamFn,
-    convertToLlm,
+    convertToLlm: (msgs) => {
+      const canUseImage = agent.state.model.input.includes('image');
+      return msgs.map((m) => toLlmMessage(m as ChatMessage, canUseImage));
+    },
     transformContext,
     // 队列语义显式声明(不依赖上游默认):一次消费一条,保持 FIFO 与 UI 镜像一致
-    followUpMode: 'one-at-a-time',
     steeringMode: 'one-at-a-time',
     sessionId: sid,
     toolExecution: 'sequential',
@@ -574,7 +582,7 @@ function ensureSessionAgent(options: RunAgentOptions): Agent {
 /** 会话删除/数据替换时释放 Agent 实例:先失效(epoch 校验丢弃迟到事件)再中止 */
 export function disposeSessionAgent(sessionId: string): void {
   // 会话被移除:其转录作废 → 队列镜像与技能加载记录一并清掉(否则同 id 重建后假 already-loaded)
-  queuedFollowUps.delete(sessionId);
+  clearSessionQueue(sessionId);
   clearLoadedSkills(sessionId);
   const entry = sessionAgents.get(sessionId);
   if (!entry) return;
@@ -584,11 +592,14 @@ export function disposeSessionAgent(sessionId: string): void {
 
 /** 全量释放(恢复/导入替换全部会话数据时调用,防陈旧转录残留) */
 export function disposeAllSessionAgents(): void {
-  queuedFollowUps.clear();
+  queuedSteerings.clear();
   clearAllLoadedSkills();
   const entries = [...sessionAgents.values()];
   sessionAgents.clear();
-  for (const entry of entries) entry.agent.abort();
+  for (const entry of entries) {
+    entry.agent.clearAllQueues();
+    entry.agent.abort();
+  }
 }
 
 /**
@@ -626,8 +637,7 @@ async function runTurnCore(
   try {
     await kickoff(agent);
     // 泵:run 结束后仍有排队消息时用 continue() 消费。
-    // followUp 只在“agent 本要停止”点被轮询(agent-loop.js:161),
-    // run 结束后(包括 agent_end 时刻)入队的消息会滞留;与上游
+    // 最后一次 steering 轮询之后入队的消息(例如 agent_end 时)由这里接续;与上游
     // AgentSession._runAgentPrompt 的 `while (await postRun()) await agent.continue()` 同构。
     while (!signal?.aborted && agent.hasQueuedMessages()) {
       await agent.continue();

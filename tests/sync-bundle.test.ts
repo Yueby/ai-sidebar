@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 // 副作用导入:测试环境的 browser 全局
 import './helpers/browser-stub';
-import { serializeSyncBundle, parseSyncBlob, decryptSyncBlob } from '../lib/syncPayload';
+import { serializeSyncBundle, parseSyncBlob, decryptSyncBlob, type SyncBundle } from '../lib/syncPayload';
 import { sanitizeSessions } from '../lib/storage';
 import type { Session, Settings } from '../lib/types';
 
@@ -33,32 +33,65 @@ const session: Session = {
   updatedAt: 2000,
 };
 
-const bundle = {
-  version: 1 as const,
+const legacyBundle: SyncBundle = {
+  version: 1,
   exportedAt: 12345,
   settings,
   sessions: [session],
   activeSessionId: 's1',
 };
 
+const bundle: SyncBundle = {
+  ...legacyBundle,
+  version: 2,
+  skills: [{
+    id: 'memory-notes',
+    name: 'memory-notes',
+    description: 'Saved notes.',
+    content: 'Remember this.',
+    source: 'user',
+    enabled: false,
+    createdAt: 123,
+  }],
+};
+
 test('bundle 序列化/解析往返无损(不加密)', async () => {
-  const blob = await serializeSyncBundle(bundle as never);
+  const blob = await serializeSyncBundle(bundle);
   const parsed = await parseSyncBlob(blob);
   assert.equal(parsed.kind, 'bundle');
   if (parsed.kind !== 'bundle') return;
-  assert.deepEqual(parsed.bundle.sessions, bundle.sessions);
-  assert.equal(parsed.bundle.activeSessionId, 's1');
-  assert.equal(parsed.bundle.version, 1);
+  assert.deepEqual(parsed.bundle, bundle);
 });
 
 test('加密往返:序列化(带密码)→ parse(encrypted) → 解密无损', async () => {
-  const blob = await serializeSyncBundle(bundle as never, 'secret-password');
+  const blob = await serializeSyncBundle(bundle, 'secret-password');
   const parsed = await parseSyncBlob(blob);
   assert.equal(parsed.kind, 'encrypted');
   if (parsed.kind !== 'encrypted') return;
   const decrypted = await decryptSyncBlob(parsed.blob, 'secret-password');
-  assert.equal(decrypted.sessions[0]?.id, 's1');
-  assert.deepEqual(decrypted.sessions, bundle.sessions);
+  assert.deepEqual(decrypted, bundle);
+});
+
+test('v1 bundle without skills parses and decrypts with skills undefined', async () => {
+  const parsed = await parseSyncBlob(await serializeSyncBundle(legacyBundle));
+  assert.equal(parsed.kind, 'bundle');
+  assert.equal(parsed.bundle.skills, undefined);
+  assert.deepEqual(parsed.bundle, legacyBundle);
+
+  const encrypted = await serializeSyncBundle(legacyBundle, 'secret-password');
+  const decrypted = await decryptSyncBlob(encrypted, 'secret-password');
+  assert.equal(decrypted.skills, undefined);
+  assert.deepEqual(decrypted, legacyBundle);
+});
+
+test('a non-array skills field fails validation in plain and encrypted bundles', async () => {
+  const invalidBundle = { ...bundle, skills: {} } as unknown as SyncBundle;
+  const parsed = await parseSyncBlob(await serializeSyncBundle(invalidBundle));
+  assert.equal(parsed.kind, 'invalid');
+  assert.equal(parsed.error, 'sync_error_invalidFile');
+
+  const encrypted = await serializeSyncBundle(invalidBundle, 'secret-password');
+  await assert.rejects(decryptSyncBlob(encrypted, 'secret-password'), /corruptFile/);
 });
 
 test('旧 Session 形状兼容:缺 draft/compaction 的 bundle 解析后经 sanitize 可用', () => {

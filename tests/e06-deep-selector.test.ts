@@ -15,6 +15,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { querySelectorAllDeep, querySelectorDeep } from '../lib/deepQuery';
 import {
   createHarness,
   resolveAllMessage,
@@ -138,4 +139,20 @@ test('E06:shadow 内嵌套匹配(外层 .item 含内层 .item)批量返回两项
   const single = await resolveElementMessage(h, '#host .item');
   assert.equal(single?.found, true);
   assert.match(String(single?.html), /OUT/, '单读仍取文档序第一项(外层)');
+});
+
+test('E06: shadow combinators retain nested child scopes and deduplicate selector groups', async () => {
+  const h = await createHarness('<!doctype html><html><body><div id="host"></div></body></html>');
+  const root = h.document.querySelector('#host').attachShadow({ mode: 'open' });
+  root.innerHTML = '<div><div><div><span>CHILD</span></div></div></div>' +
+    '<section><b>START</b><span class="item">ADJACENT</span><em>GAP</em><span class="item">LATER</span></section>';
+
+  const selector = '#host > section > b+.item, b~.item, div > div > span';
+  const single = await resolveElementMessage(h, selector);
+  assert.match(String(single?.html), /ADJACENT/);
+  const all = await resolveAllMessage(h, selector, { mode: 'text', limit: 10 });
+  assert.deepEqual(all?.items.map((item: { text: string }) => item.text), ['ADJACENT', 'LATER', 'CHILD']);
+
+  assert.equal(querySelectorDeep('#host > > section'), null);
+  assert.deepEqual(querySelectorAllDeep('#host > > section'), []);
 });

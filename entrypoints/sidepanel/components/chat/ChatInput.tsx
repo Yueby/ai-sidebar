@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { i18n } from '#i18n';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
@@ -16,10 +16,32 @@ import {
   Sliders,
   SquareMousePointer,
   Sparkles,
+  Paperclip,
+  ImageOff,
 } from 'lucide-react';
 import type { FollowUpSuggestion } from '@/lib/followUpSuggestions';
 import type { QueuedMessage } from '../../store/chatSlice';
-import type { Settings, ReasoningLevel, PickedElement, Skill, Session } from '@/lib/types';
+import {
+  MAX_DRAFT_FILES,
+  MAX_DRAFT_IMAGES,
+  type DraftFile,
+  type DraftImage,
+  type Settings,
+  type ReasoningLevel,
+  type PickedElement,
+  type Skill,
+  type Session,
+} from '@/lib/types';
+import {
+  TEXT_FILE_ACCEPT,
+  isImageFile,
+  isSupportedTextFile,
+  readTextFileForModel,
+  summarizeInlineMarkers,
+} from '@/lib/attachments';
+import { encodeBlobForModel } from '@/lib/imageFetch';
+import { Spinner } from '@/components/ui/spinner';
+import { toast } from '@/components/ui/toast';
 import { reasoningLabel } from '@/lib/reasoningLabels';
 import { SLASH_COMMANDS, type SlashCommand } from '@/lib/slashCommands';
 import { listSkills } from '@/lib/skillStore';
@@ -44,14 +66,35 @@ import { ContextPanel, type RoleShares } from './ContextPanel';
 import { SlashMenu } from './SlashMenu';
 import { TabRefBar } from './TabRefBar';
 import { InlineBadge } from './extensions/InlineBadge';
-import { buildBadgeAttrs, buildUrlBadgeAttrs, extractEditorState, isSingleUrlText } from './extensions/editorSerialize';
+import { ComposerAttachmentsContext } from './extensions/BadgeNodeView';
+import {
+  buildBadgeAttrs,
+  buildFileBadgeAttrs,
+  buildImageBadgeAttrs,
+  buildUrlBadgeAttrs,
+  extractEditorState,
+  isSingleUrlText,
+  prepareDraftContentForEditor,
+} from './extensions/editorSerialize';
 import { FaviconIcon } from './FaviconIcon';
 import { cn } from '@/lib/utils';
 
 interface ChatInputProps {
-  onSend: (text: string, targetSessionId?: string) => void;
+  onSend: (text: string, targetSessionId?: string, images?: DraftImage[], options?: { preserveDraft?: boolean; files?: DraftFile[] }) => void;
   onStop: () => void;
   isStreaming: boolean;
+  /** 本会话草稿附加的本地图片 */
+  images?: DraftImage[];
+  /** 添加本地图片到草稿 */
+  onAddImages?: (imgs: DraftImage[], targetSessionId?: string | null) => void;
+  /** 从草稿移除单张本地图片 */
+  onRemoveImage?: (id: string) => void;
+  files?: DraftFile[];
+  onAddFiles?: (files: DraftFile[], targetSessionId?: string | null) => void;
+  onRemoveFile?: (id: string) => void;
+  onSyncAttachments?: (imageIds: Set<string>, fileIds: Set<string>) => void;
+  /** 当前模型是否支持视觉输入 */
+  supportsVision?: boolean;
   /** 消息队列(已按当前会话过滤):繁忙期间排队等待发送的消息 */
   queuedMessages?: QueuedMessage[];
   /** 移除某条排队消息(按稳定 id) */
@@ -97,6 +140,31 @@ interface ChatInputProps {
 }
 
 const REASONING_LABEL_MAP = reasoningLabel;
+const EMPTY_DRAFT_IMAGES: DraftImage[] = [];
+const EMPTY_DRAFT_FILES: DraftFile[] = [];
+
+function extractClipboardFiles(dataTransfer: DataTransfer | null): File[] {
+  if (!dataTransfer) return [];
+  const fromItems: File[] = [];
+  if (dataTransfer.items) {
+    for (const item of Array.from(dataTransfer.items)) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) fromItems.push(file);
+      }
+    }
+  }
+  if (fromItems.length > 0) return fromItems;
+  if (dataTransfer.files) {
+    return Array.from(dataTransfer.files);
+  }
+  return [];
+}
+
+function isFileDragEvent(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false;
+  return Array.from(dataTransfer.types).includes('Files');
+}
 
 // 菜单展示顺序:按档位升序(能力数组顺序来自模型配置,不保证有序;未知档沉底)
 const REASONING_DISPLAY_ORDER: ReasoningLevel[] = ['off', 'low', 'medium', 'high', 'max'];
@@ -118,7 +186,7 @@ export async function dispatchSkillCommand(params: {
   getSessions: () => Session[];
   fetchSkills: () => Promise<Skill[]>;
   resetToSkillPrefix: () => void;
-  onSend: (text: string, targetSessionId?: string) => void;
+  onSend: ChatInputProps['onSend'];
 }): Promise<boolean> {
   if (params.disabled) return false;
   // R06: 首 await 前捕获目标会话 ID
@@ -145,7 +213,7 @@ export async function dispatchSkillCommand(params: {
 
   const body = `<skill_content name="${fresh.name}">\n${fresh.content}\n</skill_content>`;
   // R19: 删除提前 markSkillLoaded 调用，统一由 Agent 转录接纳后的权威生效点标记
-  params.onSend(params.args ? `${body}\n\nUser: ${params.args}` : body, targetSessionId);
+  params.onSend(params.args ? `${body}\n\nUser: ${params.args}` : body, targetSessionId, undefined, { preserveDraft: true });
   return true;
 }
 
@@ -153,6 +221,12 @@ export function ChatInput({
   onSend,
   onStop,
   isStreaming,
+  images = EMPTY_DRAFT_IMAGES,
+  onAddImages,
+  files = EMPTY_DRAFT_FILES,
+  onAddFiles,
+  onSyncAttachments,
+  supportsVision,
   queuedMessages,
   onRemoveQueuedMessage,
   followUpSuggestions,
@@ -202,6 +276,31 @@ export function ChatInput({
   const prevPickedRef = useRef<PickedElement[]>(pickedElements);
   // 草稿恢复只执行一次(编辑器就绪后)
   const restoredRef = useRef(false);
+  // 本地附件选择/拖拽/处理状态
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [encodingCount, setEncodingCount] = useState(0);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const imagesRef = useRef<DraftImage[]>(images);
+  imagesRef.current = images;
+  const filesRef = useRef<DraftFile[]>(files);
+  filesRef.current = files;
+  const onSyncAttachmentsRef = useRef(onSyncAttachments);
+  onSyncAttachmentsRef.current = onSyncAttachments;
+  const prevInlineIdsRef = useRef<{ images: Set<string>; files: Set<string> }>({
+    images: new Set(),
+    files: new Set(),
+  });
+
+  const attachmentsContextValue = useMemo(
+    () => ({
+      imagesById: new Map(images.map((img) => [img.id, img])),
+      filesById: new Map(files.map((file) => [file.id, file])),
+    }),
+    [images, files],
+  );
 
   const slashOpen = Boolean(onCommand) && !slashClosed && /^\/[^\s]*$/.test(text);
   const slashQuery = text.replace(/^\//, '').toLowerCase();
@@ -310,21 +409,145 @@ export function ChatInput({
     return true;
   };
 
+  const processAttachmentFiles = useCallback(
+    async (incomingFiles: File[]) => {
+      if (disabled || (!onAddImages && !onAddFiles) || incomingFiles.length === 0) return;
+      const targetSessionId = sessionIdRef.current;
+
+      const imageCandidates: File[] = [];
+      const textCandidates: File[] = [];
+      let unsupportedCount = 0;
+
+      for (const file of incomingFiles) {
+        if (isImageFile(file)) imageCandidates.push(file);
+        else if (isSupportedTextFile(file)) textCandidates.push(file);
+        else unsupportedCount += 1;
+      }
+
+      if (unsupportedCount > 0) {
+        toast.warning(i18n.t('composer.fileUnsupportedToast'));
+      }
+
+      const remainingImages = onAddImages
+        ? Math.max(0, MAX_DRAFT_IMAGES - imagesRef.current.length)
+        : 0;
+      if (imageCandidates.length > 0 && remainingImages <= 0) {
+        toast.warning(i18n.t('composer.imageLimitToast', { max: MAX_DRAFT_IMAGES }));
+      } else if (imageCandidates.length > remainingImages) {
+        toast.warning(i18n.t('composer.imageLimitToast', { max: MAX_DRAFT_IMAGES }));
+      }
+      const imagesToProcess = imageCandidates.slice(0, remainingImages);
+
+      const remainingFiles = onAddFiles
+        ? Math.max(0, MAX_DRAFT_FILES - filesRef.current.length)
+        : 0;
+      if (textCandidates.length > 0 && remainingFiles <= 0) {
+        toast.warning(i18n.t('composer.fileLimitToast', { max: MAX_DRAFT_FILES }));
+      } else if (textCandidates.length > remainingFiles) {
+        toast.warning(i18n.t('composer.fileLimitToast', { max: MAX_DRAFT_FILES }));
+      }
+      const filesToProcess = textCandidates.slice(0, remainingFiles);
+
+      const totalCount = imagesToProcess.length + filesToProcess.length;
+      if (totalCount === 0) return;
+
+      setEncodingCount((count) => count + totalCount);
+      try {
+        const [imageResults, fileResults] = await Promise.all([
+          Promise.all(
+            imagesToProcess.map(async (file) => {
+              const encoded = await encodeBlobForModel(file);
+              if (!encoded) return null;
+              const draftImg: DraftImage = {
+                id: crypto.randomUUID(),
+                data: encoded.data,
+                mimeType: encoded.mimeType,
+                ...(file.name ? { name: file.name } : {}),
+              };
+              return draftImg;
+            }),
+          ),
+          Promise.all(filesToProcess.map((file) => readTextFileForModel(file))),
+        ]);
+
+        const addedImages = imageResults.filter((item): item is DraftImage => item !== null);
+        if (addedImages.length < imagesToProcess.length) {
+          toast.error(i18n.t('composer.imageDecodeFailed'));
+        }
+
+        const addedFiles: DraftFile[] = [];
+        const failureReasons = new Set<string>();
+        for (const res of fileResults) {
+          if (res.ok) addedFiles.push(res.file);
+          else failureReasons.add(res.reason);
+        }
+        if (failureReasons.has('too_large')) {
+          toast.warning(i18n.t('composer.fileTooLargeToast'));
+        }
+        if (failureReasons.has('binary')) {
+          toast.warning(i18n.t('composer.fileBinaryToast'));
+        }
+        if (failureReasons.has('unsupported')) {
+          toast.warning(i18n.t('composer.fileUnsupportedToast'));
+        }
+        if (failureReasons.has('read_failed')) {
+          toast.error(i18n.t('composer.fileReadFailedToast'));
+        }
+
+        if (addedImages.length > 0) {
+          onAddImages?.(addedImages, targetSessionId);
+        }
+        if (addedFiles.length > 0) {
+          onAddFiles?.(addedFiles, targetSessionId);
+        }
+
+        // 若用户仍停留在发起添加的同一会话，立即在编辑器光标处插入内联徽章节点
+        if (
+          sessionIdRef.current === targetSessionId &&
+          editorRef.current &&
+          (addedImages.length > 0 || addedFiles.length > 0)
+        ) {
+          const fallbackImgLabel = i18n.t('composer.imageAttachmentAlt');
+          const nodes: Array<{ type: 'inlineBadge'; attrs: ReturnType<typeof buildImageBadgeAttrs> } | { type: 'text'; text: string }> = [];
+          for (const img of addedImages) {
+            nodes.push({ type: 'inlineBadge', attrs: buildImageBadgeAttrs(img, fallbackImgLabel) });
+            nodes.push({ type: 'text', text: ' ' });
+          }
+          for (const file of addedFiles) {
+            nodes.push({ type: 'inlineBadge', attrs: buildFileBadgeAttrs(file) });
+            nodes.push({ type: 'text', text: ' ' });
+          }
+          editorRef.current.chain().focus().insertContent(nodes).run();
+        }
+      } finally {
+        setEncodingCount((count) => Math.max(0, count - totalCount));
+      }
+    },
+    [disabled, onAddImages, onAddFiles],
+  );
+
   const handleSend = useCallback(() => {
-    const trimmed = text.trim();
-    if (!trimmed || disabled) return;
-    if (dispatchSlashCommand(trimmed)) return;
-    onSend(trimmed);
-    // 规则 4:发送后草稿清空(编辑器清空 + 上报 App 清 draft)
+    const liveState = editorRef.current ? extractEditorState(editorRef.current) : null;
+    const trimmed = (liveState ? liveState.text : text).trim();
+    const filteredImages = liveState ? images.filter((img) => liveState.imageIds.has(img.id)) : images;
+    const filteredFiles = liveState ? files.filter((file) => liveState.fileIds.has(file.id)) : files;
+    const attachedImages = filteredImages.length > 0 ? filteredImages : undefined;
+    const attachedFiles = filteredFiles.length > 0 ? filteredFiles : undefined;
+    if ((!trimmed && !attachedImages && !attachedFiles) || disabled || encodingCount > 0) return;
+    if (trimmed && dispatchSlashCommand(trimmed)) return;
+    onSend(trimmed, undefined, attachedImages, attachedFiles ? { files: attachedFiles } : undefined);
+    // 规则 4:发送后草稿清空(先置空追踪集合防 clearContent 触发多余同步)
+    prevInlineIdsRef.current = { images: new Set(), files: new Set() };
     editorRef.current?.commands.clearContent();
     reportText('');
     // eslint-disable-next-line react-hooks/exhaustive-deps -- dispatchSlashCommand 为组件内函数;其依赖的技能列表由 skills 项保证同步重算
-  }, [text, disabled, onSend, reportText, onCommand, onInputChange, skills]);
+  }, [text, images, files, disabled, encodingCount, onSend, reportText, onCommand, onInputChange, skills]);
 
   // ── 编辑器回调经 ref 间接(useEditor options 只捕获稳定引用,回调取实时值)─────────
   const editorRef = useRef<Editor | null>(null);
   const sendRef = useRef<() => void>(() => {});
   const executeCommandRef = useRef<(name: string, args: string) => void>(() => {});
+  const processAttachmentFilesRef = useRef<(files: File[]) => Promise<void>>(async () => {});
   const slashStateRef = useRef<{ open: boolean; commands: SlashCommand[]; activeIndex: number }>({
     open: false,
     commands: [],
@@ -332,6 +555,7 @@ export function ChatInput({
   });
   sendRef.current = handleSend;
   executeCommandRef.current = executeCommand;
+  processAttachmentFilesRef.current = processAttachmentFiles;
   slashStateRef.current = { open: slashOpen, commands: filteredCommands, activeIndex: slashActiveIndex };
 
   const editor = useEditor({
@@ -403,6 +627,12 @@ export function ChatInput({
         return false;
       },
       handlePaste: (view, event) => {
+        const pastedFiles = extractClipboardFiles(event.clipboardData);
+        if (pastedFiles.length > 0) {
+          event.preventDefault();
+          void processAttachmentFilesRef.current(pastedFiles);
+          return true;
+        }
         const clipboardText = event.clipboardData?.getData('text/plain');
         if (!clipboardText) return false;
         // 单一 URL 粘贴 → url 徽章(多行/含空格走普通文本);
@@ -420,8 +650,21 @@ export function ChatInput({
       },
     },
     onUpdate: ({ editor: ed }) => {
-      // 序列化文本含 <picked-element …/> 块原文 → reportText 同步 state + 草稿链
-      reportText(extractEditorState(ed).text);
+      // 序列化文本含内联徽章块原文 → reportText 同步 state + 草稿链
+      const extracted = extractEditorState(ed);
+      reportText(extracted.text);
+      if (restoredRef.current) {
+        const prev = prevInlineIdsRef.current;
+        const removedImage = Array.from(prev.images).some((id) => !extracted.imageIds.has(id));
+        const removedFile = Array.from(prev.files).some((id) => !extracted.fileIds.has(id));
+        prevInlineIdsRef.current = {
+          images: new Set(extracted.imageIds),
+          files: new Set(extracted.fileIds),
+        };
+        if (removedImage || removedFile) {
+          onSyncAttachmentsRef.current?.(extracted.imageIds, extracted.fileIds);
+        }
+      }
     },
     // 中文 IME:ProseMirror 原生处理 composition,无需任何自定义代码
   });
@@ -445,18 +688,24 @@ export function ChatInput({
     }
   }, [pickedElements, editor]);
 
-  // 草稿恢复:setContent(含 <picked-element …/> 块的草稿文本)→ parseHTML 自动还原徽章节点;
-  // 历史草稿的标记文本 [element:N]/[元素:N] 直接剥离(旧数据可弃);key=sessionId 重挂载保证会话切换重建。
+  // 草稿恢复: prepareDraftContentForEditor 统一还原四类内联徽章节点并补齐草稿中尚未内联的附件;
+  // key=sessionId 重挂载保证会话切换重建。
   useEffect(() => {
     if (!editor || restoredRef.current) return;
-    restoredRef.current = true;
-    const cleaned = initialInput
-      .replace(/\s*\[element:\d+\]/g, '')
-      .replace(/\s*\[元素:\d+\]/g, '');
-    if (cleaned.trim()) {
-      editor.commands.setContent(cleaned);
+    const prepared = prepareDraftContentForEditor(initialInput, images, files);
+    if (prepared) {
+      editor.commands.setContent(prepared);
     }
-    if (initialInput) {
+    const restored = extractEditorState(editor);
+    prevInlineIdsRef.current = {
+      images: new Set(restored.imageIds),
+      files: new Set(restored.fileIds),
+    };
+    restoredRef.current = true;
+    if (restored.text !== text) {
+      reportText(restored.text);
+    }
+    if (initialInput || images.length > 0 || files.length > 0) {
       editor.commands.focus('end');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅挂载时执行(key 重挂载)
@@ -623,6 +872,65 @@ export function ChatInput({
 
   const hasRefTabs = Boolean(refTabs && refTabs.length > 0);
   const hasQueued = Boolean(queuedMessages && queuedMessages.length > 0);
+  const hasImages = images.length > 0;
+  const hasFiles = files.length > 0;
+  const canAttach = Boolean(onAddImages || onAddFiles);
+  const canSend = (text.trim().length > 0 || hasImages || hasFiles) && !disabled && encodingCount === 0;
+  const showNonVisionNotice = hasImages && supportsVision === false;
+
+  const handleComposerPaste = useCallback(
+    (event: React.ClipboardEvent<HTMLDivElement>) => {
+      if (event.defaultPrevented) return;
+      const pastedFiles = extractClipboardFiles(event.clipboardData);
+      if (pastedFiles.length > 0) {
+        event.preventDefault();
+        void processAttachmentFiles(pastedFiles);
+      }
+    },
+    [processAttachmentFiles],
+  );
+
+  const handleDragEnter = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      if (disabled || !canAttach || !isFileDragEvent(event.dataTransfer)) return;
+      event.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDraggingFiles(true);
+    },
+    [disabled, canAttach],
+  );
+
+  const handleDragOver = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      if (disabled || !canAttach || !isFileDragEvent(event.dataTransfer)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    },
+    [disabled, canAttach],
+  );
+
+  const handleDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (dragDepthRef.current === 0) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+      if (disabled || !canAttach) return;
+      const droppedFiles = Array.from(event.dataTransfer.files);
+      if (droppedFiles.length > 0) {
+        event.preventDefault();
+        void processAttachmentFiles(droppedFiles);
+      }
+    },
+    [disabled, canAttach, processAttachmentFiles],
+  );
 
   return (
     <div
@@ -673,8 +981,11 @@ export function ChatInput({
             >
               <div className="flex items-center gap-1.5 min-w-0 flex-1">
                 <span className="size-1.5 rounded-full bg-primary animate-pulse shrink-0" />
-                <span className="text-[11px] text-foreground font-medium truncate">
+                <span className="text-[11px] text-foreground font-medium shrink-0">
                   {i18n.t('composer.queuedCount', { count: queuedMessages.length })}
+                </span>
+                <span className="text-[10px] text-muted-foreground truncate">
+                  · {i18n.t('composer.queuedHint')}
                 </span>
               </div>
 
@@ -709,16 +1020,18 @@ export function ChatInput({
             >
               <div className="overflow-hidden">
                 <div className="px-1.5 pb-3 pt-0.5 space-y-0.5 max-h-40 overflow-y-auto border-t border-border/30">
-              {queuedMessages.map((queued) => (
+              {queuedMessages.map((queued) => {
+                const displaySummary = summarizeInlineMarkers(queued.text) || queued.text;
+                return (
                 <div
                   key={queued.id}
                   className="group/item flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-background/80 transition-colors text-[11px]"
                 >
                   <span
                     className="truncate min-w-0 flex-1 font-normal text-foreground cursor-default"
-                    title={queued.text}
+                    title={displaySummary}
                   >
-                    {queued.text}
+                    {displaySummary}
                   </span>
 
                   <Tooltip>
@@ -742,7 +1055,8 @@ export function ChatInput({
                     </TooltipContent>
                   </Tooltip>
                 </div>
-              ))}
+                );
+              })}
                 </div>
               </div>
             </div>
@@ -764,10 +1078,45 @@ export function ChatInput({
 
       {/* Input container (TipTap 编辑器 + 底部工具栏, 向上 -mt-2 压住引用区或队列条底部) */}
       <div
-        className={`pointer-events-auto relative z-20 flex flex-col rounded-xl border border-border/60 bg-card shadow-xs transition-[box-shadow,border-color] duration-200 ease-out focus-within:ring-1 focus-within:ring-ring ${
-          hasRefTabs || hasQueued ? '-mt-2' : ''
-        }`}
+        onPaste={handleComposerPaste}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={cn(
+          'pointer-events-auto relative z-20 flex flex-col rounded-xl border border-border/60 bg-card shadow-xs transition-[box-shadow,border-color] duration-200 ease-out focus-within:ring-1 focus-within:ring-ring',
+          (hasRefTabs || hasQueued) && '-mt-2',
+          isDraggingFiles && 'border-foreground/40 ring-1 ring-ring',
+        )}
       >
+        {/* 拖拽附件覆盖层 */}
+        {isDraggingFiles && (
+          <div
+            className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-foreground/30 bg-card/95 backdrop-blur-[2px] text-xs font-medium text-foreground animate-in fade-in-0 duration-100 motion-reduce:animate-none"
+            aria-hidden="true"
+          >
+            <Paperclip className="size-4 text-muted-foreground shrink-0" />
+            <span>{i18n.t('composer.attachmentDropHint')}</span>
+          </div>
+        )}
+
+        {/* 隐藏的本地图片/文本文件选择器 */}
+        {canAttach && (
+          <input
+            ref={attachmentInputRef}
+            type="file"
+            accept={TEXT_FILE_ACCEPT}
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const selected = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = '';
+              if (selected.length > 0) {
+                void processAttachmentFiles(selected);
+              }
+            }}
+          />
+        )}
 
         {/* 斜杠命令浮层:输入框上方 */}
         {slashOpen && onCommand && (
@@ -781,6 +1130,37 @@ export function ChatInput({
             onHover={setSlashIndex}
           />
         )}
+
+        {/* 轻量单行状态条:仅处理中或非视觉模型附加图片时展示(附件本身已内联在正文中) */}
+        {(encodingCount > 0 || showNonVisionNotice) && (
+          <div className="px-2.5 pt-2 pb-0.5 flex flex-col gap-1">
+            {encodingCount > 0 && (
+              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground select-none">
+                <Spinner className="size-3 text-muted-foreground shrink-0" />
+                <span className="truncate">{i18n.t('composer.attachmentProcessing')}</span>
+              </div>
+            )}
+
+            {showNonVisionNotice && (
+              <TooltipProvider delay={200}>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/50 px-2 py-1 text-[11px] leading-snug text-muted-foreground select-none min-w-0" />
+                    }
+                  >
+                    <ImageOff className="size-3 shrink-0" />
+                    <span className="truncate">{i18n.t('composer.imageUnsupportedModel')}</span>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">
+                    {i18n.t('composer.imageUnsupportedModel')}
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+            )}
+          </div>
+        )}
+
         {/* TipTap 编辑器:inline 徽章原子节点(Backspace/删除由 PM 原生处理);
             空文档占位用覆盖层(text 状态驱动,无额外依赖) */}
         <div className="relative w-full">
@@ -789,13 +1169,15 @@ export function ChatInput({
               {disabled ? i18n.t('composer.disabledPlaceholder') : placeholder}
             </div>
           )}
-          <EditorContent editor={editor} />
+          <ComposerAttachmentsContext.Provider value={attachmentsContextValue}>
+            <EditorContent editor={editor} />
+          </ComposerAttachmentsContext.Provider>
         </div>
 
         {/* Toolbar row inside composer */}
         <TooltipProvider delay={200}>
         <div className="flex items-center justify-between px-2 pb-2 pt-0.5 gap-1">
-          {/* Left: [+] Add menu (Far left), Model Switcher, Reasoning Level, Context Ring */}
+          {/* Left: [+] Add menu (Far left), Attach image, Model Switcher, Reasoning Level, Context Ring */}
           <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto">
             {/* 1. Permanent Unified Add [+] Menu on far left */}
             <DropdownMenu onOpenChange={handleDropdownOpenChange}>
@@ -824,6 +1206,36 @@ export function ChatInput({
               </Tooltip>
               {renderAddTabMenuContent('start')}
             </DropdownMenu>
+
+            {/* 1b. Attach local image or text/code file picker button */}
+            {canAttach && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      disabled={disabled}
+                      onClick={() => {
+                        if (images.length >= MAX_DRAFT_IMAGES && files.length >= MAX_DRAFT_FILES) {
+                          toast.warning(i18n.t('composer.fileLimitToast', { max: MAX_DRAFT_FILES }));
+                          return;
+                        }
+                        attachmentInputRef.current?.click();
+                      }}
+                      className="size-6 text-muted-foreground hover:text-foreground shrink-0"
+                      aria-label={i18n.t('composer.addAttachment')}
+                    />
+                  }
+                >
+                  <Paperclip className="size-3.5 shrink-0" />
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {i18n.t('composer.addAttachmentTooltip', { max: MAX_DRAFT_IMAGES })}
+                </TooltipContent>
+              </Tooltip>
+            )}
 
             {/* 2. Model Switcher Dropdown */}
             {activeProvider && activeModel ? (
@@ -1017,7 +1429,7 @@ export function ChatInput({
                   <Button
                     type="button"
                     size="icon"
-                    disabled={!text.trim() || disabled}
+                    disabled={!canSend}
                     onClick={handleSend}
                     className="size-6"
                   >
@@ -1027,7 +1439,7 @@ export function ChatInput({
                 }
               />
               <TooltipContent side="top">
-                {i18n.t('composer.sendHint')}
+                {isStreaming ? i18n.t('composer.steerSendHint') : i18n.t('composer.sendHint')}
               </TooltipContent>
             </Tooltip>
           </div>

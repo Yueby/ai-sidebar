@@ -211,6 +211,8 @@ export function sessionToJsonl(session: Session): string {
     (session.draft.input ||
       session.draft.refTabs.length > 0 ||
       session.draft.pickedElements.length > 0 ||
+      (session.draft.images?.length ?? 0) > 0 ||
+      (session.draft.files?.length ?? 0) > 0 ||
       session.draft.pageContextEnabled === false)
   ) {
     entries.push({

@@ -56,28 +56,38 @@ function serializeSkillWrite<T>(work: () => Promise<T>): Promise<T> {
  */
 export async function listSkills(): Promise<Skill[]> {
   const stored = await skillsItem.getValue().catch(() => [] as unknown[]);
-  const skills: Skill[] = [];
-  let dropped = 0;
-  for (const entry of Array.isArray(stored) ? stored : []) {
-    const skill = sanitizeSkill(entry);
-    if (!skill) {
-      dropped += 1;
-      continue;
-    }
-    if (skills.some((s) => s.name.toLowerCase() === skill.name.toLowerCase())) {
-      dropped += 1; // 同名条目:先到先得(存储由我们单写,重复即异常)
-      continue;
-    }
-    skills.push(skill);
-  }
+  const { skills, dropped } = cleanSkills(Array.isArray(stored) ? stored : []);
   if (dropped > 0) {
     console.warn(`[skills] dropped ${dropped} invalid or duplicate stored skill entr(ies)`);
   }
-  const merged = mergeBuiltinSkills(skills);
-  // 读**永不写盘**:合并只在内存生效(内置正文随代码刷新,每次读都会重新合并)。
-  // 这里写盘会绕过 serializeSkillWrite,与并发的 save/setEnabled 相撞并把它们的更新抹掉
-  // (实测:两次并发 saveSkill 后只剩内置技能)。下一次变更会把当前状态整体写下去。
-  return merged.skills;
+  return mergeBuiltinSkills(skills).skills;
+}
+
+function cleanSkills(rawSkills: readonly unknown[]): { skills: Skill[]; dropped: number } {
+  const skills: Skill[] = [];
+  const names = new Set<string>();
+  let dropped = 0;
+  for (const entry of rawSkills) {
+    const skill = sanitizeSkill(entry);
+    const name = skill?.name.toLowerCase();
+    if (!skill || !name || names.has(name)) {
+      dropped += 1;
+      continue;
+    }
+    names.add(name);
+    skills.push(skill);
+  }
+  return { skills, dropped };
+}
+
+export async function replaceAllSkills(
+  rawSkills: readonly unknown[],
+): Promise<{ ok: true; skills: Skill[] } | { ok: false; error: string }> {
+  return serializeSkillWrite(async () => {
+    const { skills } = mergeBuiltinSkills(cleanSkills(rawSkills).skills);
+    const wrote = await writeSkills(skills);
+    return wrote.ok ? { ok: true, skills } : wrote;
+  });
 }
 
 export interface SaveSkillInput {

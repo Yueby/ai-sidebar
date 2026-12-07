@@ -93,7 +93,9 @@ function serializeConversation(messages: ChatMessage[]): string {
   const parts: string[] = [];
   for (const msg of messages) {
     if (msg.role === 'user') {
-      const content = contentText(msg.content, '');
+      const content = typeof msg.content === 'string'
+        ? msg.content
+        : msg.content.map((block) => block.type === 'text' ? block.text : '\n[Attached image]\n').join('').trim();
       if (content) parts.push(`[User]: ${content}`);
     } else if (msg.role === 'assistant') {
       const thinkingParts: string[] = [];

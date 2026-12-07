@@ -2,13 +2,21 @@ import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 
 /** 稳定空数组:memo 化的列表项做浅比较,`[]` 字面量每次渲染都是新引用 → 会击穿 memo */
 const NO_LABELS: string[] = [];
+const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_DRAFT_IMAGES: DraftImage[] = [];
+const EMPTY_DRAFT_FILES: DraftFile[] = [];
 import { i18n } from '#i18n';
 import { X } from 'lucide-react';
-import type {
-  ProviderConfig,
-  ReasoningLevel,
-  ChatMessage,
+import {
+  MAX_DRAFT_IMAGES,
+  MAX_DRAFT_FILES,
+  type ProviderConfig,
+  type ReasoningLevel,
+  type ChatMessage,
+  type DraftImage,
+  type DraftFile,
 } from '@/lib/types';
+import { parseAttachedFileTag, parseAttachedImageTag, serializeDraftFileBlock, serializeDraftImageBlock } from '@/lib/attachments';
 import { DEFAULT_SETTINGS, findActiveModel } from '@/lib/providers';
 import { effectiveMessages, estimateContextTokens, estimateTokens, shouldCompact } from '@/lib/contextTokens';
 import { SLASH_COMMANDS } from '@/lib/slashCommands';
@@ -20,8 +28,12 @@ import { usePageContextRefs } from './hooks/usePageContextRefs';
 import { useCompact } from './hooks/useCompact';
 import { useQuickPrompts } from './hooks/useQuickPrompts';
 import { useFollowUpSuggestions } from './hooks/useFollowUpSuggestions';
+import { useSelectionAction } from './hooks/useSelectionAction';
+import { resolveAiLanguage } from '@/lib/language';
 import { clearPendingDraftSaves, clearSessionModeState } from './store/sessionSlice';
 import { replaceAllSessions } from '@/lib/sessionStore';
+import { replaceAllSkills } from '@/lib/skillStore';
+import { clearAllLoadedSkills } from '@/lib/skillRuntime';
 import { disposeAllSessionAgents, cancelQueuedMessage } from '@/lib/agent';
 import { disposeAllRuntimes } from '@/lib/sessionRuntime';
 import { activeSessionIdItem, sanitizeSessions, sanitizeSettings } from '@/lib/storage';
@@ -90,6 +102,8 @@ export default function App() {
 
   // ── Composer 草稿(提升至此以供建议域感知输入) ──────────────────
   const draft = currentSession?.draft ?? EMPTY_DRAFT;
+  const draftImages = draft.images ?? EMPTY_DRAFT_IMAGES;
+  const draftFiles = draft.files ?? EMPTY_DRAFT_FILES;
   // 网页引用开关是**会话级**的(决策 48):存在本会话草稿里,缺省开,新会话永远默认开
   const pageContextOn = draft.pageContextEnabled !== false;
 
@@ -217,6 +231,33 @@ export default function App() {
     [patchActiveDraft, followUps]
   );
 
+  // ── 划词 / 右键快捷动作消费 ────────────────────────────────────
+  useSelectionAction({
+    enabled: loaded && Boolean(activeSessionId),
+    aiLanguage: resolveAiLanguage(settings.language),
+    onRunAction: (action, built) => {
+      setCurrentView('chat');
+      followUps.clearSuggestions();
+      if (
+        typeof action.tabId === 'number' &&
+        pageContextOn &&
+        !draft.refTabs.some((t) => t.id === action.tabId)
+      ) {
+        pageRefs.addRefTab({
+          id: action.tabId,
+          title: action.pageTitle ?? '',
+          url: action.pageUrl ?? '',
+        });
+      }
+      if (built.autoSend && activeModelInfo) {
+        void chat.handleSendMessage(built.prompt, undefined, undefined, { preserveDraft: true });
+      } else {
+        patchActiveDraft((d) => ({ ...d, input: d.input.trim() ? `${d.input}\n\n${built.prompt}` : built.prompt }));
+        setComposerNonce((n) => n + 1);
+      }
+    },
+  });
+
   // ── 技能创作专属预填与会话导航 ──────────────────────────────────
   const creatingSkillWithAiRef = useRef(false);
   const handleCreateSkillWithAi = useCallback(
@@ -262,6 +303,109 @@ export default function App() {
     [patchActiveDraft, followUps]
   );
 
+  const handleAddDraftImages = useCallback(
+    (incoming: DraftImage[], targetSessionId?: string | null) => {
+      const store = useAppStore.getState();
+      const owner = targetSessionId === undefined ? store.activeSessionId : targetSessionId;
+      if (!owner || incoming.length === 0) return;
+      store.patchDraftOf(owner, (d) => {
+        const existing = d.images ?? [];
+        const seen = new Set(existing.map((img) => img.id));
+        const merged = [...existing];
+        for (const img of incoming) {
+          if (merged.length >= MAX_DRAFT_IMAGES) break;
+          if (seen.has(img.id)) continue;
+          seen.add(img.id);
+          merged.push(img);
+        }
+        if (merged.length === existing.length) return d;
+        if (owner === store.activeSessionId) return { ...d, images: merged };
+        const markers = merged.slice(existing.length).map(serializeDraftImageBlock).join(' ');
+        const input = d.input ? `${d.input} ${markers}` : markers;
+        return { ...d, images: merged, input };
+      });
+    },
+    []
+  );
+
+  const handleRemoveDraftImage = useCallback(
+    (id: string) => {
+      patchActiveDraft((d) => {
+        const existing = d.images ?? [];
+        const next = existing.filter((img) => img.id !== id);
+        if (next.length === existing.length) return d;
+        const input = d.input.replace(/<attached-image(?=[\s/>])[^>]*>/g, (tag) =>
+          parseAttachedImageTag(tag)?.id === id ? '' : tag);
+        const copy = { ...d, input };
+        if (next.length > 0) copy.images = next;
+        else delete copy.images;
+        return copy;
+      });
+    },
+    [patchActiveDraft]
+  );
+
+  const handleAddDraftFiles = useCallback(
+    (incoming: DraftFile[], targetSessionId?: string | null) => {
+      const store = useAppStore.getState();
+      const owner = targetSessionId === undefined ? store.activeSessionId : targetSessionId;
+      if (!owner || incoming.length === 0) return;
+      store.patchDraftOf(owner, (d) => {
+        const existing = d.files ?? [];
+        const seen = new Set(existing.map((file) => file.id));
+        const added: DraftFile[] = [];
+        for (const file of incoming) {
+          if (existing.length + added.length >= MAX_DRAFT_FILES) break;
+          if (seen.has(file.id)) continue;
+          seen.add(file.id);
+          added.push(file);
+        }
+        if (!added.length) return d;
+        const files = [...existing, ...added];
+        if (owner === store.activeSessionId) return { ...d, files };
+        const markers = added.map(serializeDraftFileBlock).join(' ');
+        const input = d.input ? `${d.input} ${markers}` : markers;
+        return { ...d, input, files };
+      });
+    },
+    []
+  );
+
+  const handleRemoveDraftFile = useCallback(
+    (id: string) => {
+      patchActiveDraft((d) => {
+        const files = d.files?.filter((file) => file.id !== id);
+        if (files?.length === d.files?.length) return d;
+        const input = d.input.replace(/<attached-file(?=[\s/>])[^>]*>/g, (tag) =>
+          parseAttachedFileTag(tag)?.id === id ? '' : tag);
+        const copy = { ...d, input };
+        if (files?.length) copy.files = files;
+        else delete copy.files;
+        return copy;
+      });
+    },
+    [patchActiveDraft]
+  );
+
+  const handleSyncDraftAttachments = useCallback(
+    (activeImageIds: Set<string>, activeFileIds: Set<string>) => {
+      const store = useAppStore.getState();
+      if (!activeSessionId || store.activeSessionId !== activeSessionId) return;
+      store.patchDraftOf(activeSessionId, (d) => {
+        const images = d.images?.filter((image) => activeImageIds.has(image.id));
+        const files = d.files?.filter((file) => activeFileIds.has(file.id));
+        if (images?.length === d.images?.length && files?.length === d.files?.length) return d;
+        const copy = { ...d };
+        if (images?.length) copy.images = images;
+        else delete copy.images;
+        if (files?.length) copy.files = files;
+        else delete copy.files;
+        return copy;
+      });
+    },
+    [activeSessionId]
+  );
+
   // 统计本轮 in-flight / live 消息中需要门控确认的工具调用总数(支持分页 1/N 呈现)
   // 会话隔离派生:运行/门控归属 = in-flight 声明的会话;仅当与当前视图一致才在视图内呈现
   // (live 流式气泡/停止按钮/队列条/门控卡),否则后台运行——当前会话完全不受影响
@@ -279,11 +423,17 @@ export default function App() {
     ? { sessionId: currentSession!.id, messages: currentRun.inFlight }
     : null;
   // 只追加「尚未进入 session.messages」的 in-flight 项:被注入的排队 user 消息会短暂同时存在于
-  // in-flight 与后续转录,按对象身份去重避免重复渲染/重复计 token
-  const appendedInFlight =
-    inFlight && inFlight.sessionId === currentSession?.id
-      ? inFlight.messages.filter((m) => !(currentSession?.messages ?? []).includes(m))
-      : [];
+  // in-flight 与后续转录,按对象身份去重避免重复渲染/重复计 token。
+  // 必须 memo:流式文本每 50ms 刷新一次,若直接 .filter 产新数组会连带击穿下游 displayedMessages 与 MessageList memo。
+  const runInFlight = currentRun?.inFlight;
+  const sessionMessages = currentSession?.messages;
+  const appendedInFlight = useMemo(
+    () =>
+      runInFlight && runInFlight.length > 0
+        ? runInFlight.filter((m) => !(sessionMessages ?? []).includes(m))
+        : EMPTY_MESSAGES,
+    [runInFlight, sessionMessages],
+  );
   const streamingContent = currentRun?.content ?? '';
   const streamingThinking = currentRun?.thinking ?? '';
   const activeToolNames = currentRun?.toolNames ?? NO_LABELS;
@@ -325,28 +475,15 @@ export default function App() {
     return { step: currentStep, total: totalCount };
   }, [currentGate, currentSession, inFlight, activeToolNames, gate.resolvedGateCounts]);
 
-  // 上下文占用派生:有效历史(压缩过 = [摘要]+之后)× 当前模型窗口 + 三角色占比(lib estimateTokens 统一口径)。
-  // in-flight 消息与流式 live 文本一并计入尾部,环随流式增长
-  const contextData = useMemo(() => {
+  // 上下文占用派生:拆成「历史+inFlight 基座」与「量化流式增量」两层，
+  // 避免 60fps 流式期间每帧重算整场会话 token 并连带触发 ChatInput(TipTap) 重渲
+  const baseContextData = useMemo(() => {
     const model = activeModelInfo?.model;
     if (!model) return null;
-    const liveInFlight = appendedInFlight;
-    const all = [...(currentSession?.messages ?? []), ...liveInFlight];
+    const all = [...(currentSession?.messages ?? []), ...appendedInFlight];
     const effective = effectiveMessages(all, currentSession?.compaction);
-    // 流式中的 live 文本(尚未 message_end 物化)计入尾部
-    if (isStreamingHere && streamingContent) {
-      effective.push({
-        role: 'assistant',
-        content: [{ type: 'text', text: streamingContent }],
-        api: 'openai-completions',
-        provider: '',
-        model: '',
-        stopReason: 'stop',
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        timestamp: 0,
-      } as ChatMessage);
-    }
-    const usage = estimateContextTokens(effective, model.contextWindow ?? 128000);
+    const windowSize = model.contextWindow ?? 128000;
+    const usage = estimateContextTokens(effective, windowSize);
     const roleShares = { user: 0, assistant: 0, toolResult: 0 };
     for (const m of effective) {
       const t = estimateTokens(m);
@@ -354,8 +491,33 @@ export default function App() {
       else if (m.role === 'assistant') roleShares.assistant += t;
       else if (m.role === 'toolResult') roleShares.toolResult += t;
     }
-    return { usage, roleShares };
-  }, [activeModelInfo, currentSession, inFlight, currentRun, streamingContent]);
+    return { usage, roleShares, windowSize };
+  }, [activeModelInfo, currentSession?.messages, currentSession?.compaction, appendedInFlight]);
+
+  // 流式增量按 600 字符量化分桶(约每 ~200 token 更新一次占用环)，98%+ 帧保持 contextData 引用稳定
+  const liveTokenBucket =
+    isStreamingHere && streamingContent ? Math.floor(streamingContent.length / 600) * 200 : 0;
+
+  const contextData = useMemo(() => {
+    if (!baseContextData) return null;
+    if (liveTokenBucket === 0) {
+      return { usage: baseContextData.usage, roleShares: baseContextData.roleShares };
+    }
+    const tokens = baseContextData.usage.tokens + liveTokenBucket;
+    const windowSize = baseContextData.windowSize;
+    return {
+      usage: {
+        ...baseContextData.usage,
+        tokens,
+        trailingTokens: baseContextData.usage.trailingTokens + liveTokenBucket,
+        pct: windowSize > 0 ? Math.round((tokens / windowSize) * 100) : 0,
+      },
+      roleShares: {
+        ...baseContextData.roleShares,
+        assistant: baseContextData.roleShares.assistant + liveTokenBucket,
+      },
+    };
+  }, [baseContextData, liveTokenBucket]);
 
   // 模型切换溢出建议:当前上下文超出新模型窗口(shouldCompact)→ 建议压缩,不自动执行
   // 用户可手动关闭本次提示(切会话或会话更新后若依然超出可再次自然产生或关闭)
@@ -382,6 +544,12 @@ export default function App() {
       ) {
         throw new Error(i18n.t('sync.error.streaming'));
       }
+      if (Array.isArray(bundle.skills)) {
+        const skillsResult = await replaceAllSkills(bundle.skills);
+        if (!skillsResult.ok) {
+          throw new Error(skillsResult.error);
+        }
+      }
       // 防 400ms 防抖窗口内的旧会话对象在恢复后落盘回滚(major-4)
       clearPendingDraftSaves();
       clearSessionModeState();
@@ -392,6 +560,7 @@ export default function App() {
       // 全部会话数据被替换:释放旧的自持 Agent 与运行时实例(陈旧转录不得残留)
       disposeAllSessionAgents();
       disposeAllRuntimes();
+      clearAllLoadedSkills();
       await replaceAllSessions(sessions, () => {
         store.setSessions(sessions);
       });
@@ -749,11 +918,19 @@ export default function App() {
           <ChatInput
             key={`${activeSessionId ?? 'none'}#${composerNonce}`}
             overlap={!isGateHere && !slashHelpOpen}
-            onSend={(text, targetSessionId) => {
+            onSend={(text, targetSessionId, images, options) => {
               followUps.clearSuggestions();
-              void chat.handleSendMessage(text, targetSessionId);
+              void chat.handleSendMessage(text, targetSessionId, images, options);
             }}
             onStop={() => chat.handleStopGeneration(currentSession?.id)}
+            images={draftImages}
+            onAddImages={handleAddDraftImages}
+            onRemoveImage={handleRemoveDraftImage}
+            files={draftFiles}
+            onAddFiles={handleAddDraftFiles}
+            onRemoveFile={handleRemoveDraftFile}
+            onSyncAttachments={handleSyncDraftAttachments}
+            supportsVision={Boolean(activeModelInfo?.model.vision)}
             isStreaming={isStreamingHere}
             queuedMessages={queuedMessages.filter((q) => q.sessionId === currentSession?.id)}
             onRemoveQueuedMessage={(id) => {

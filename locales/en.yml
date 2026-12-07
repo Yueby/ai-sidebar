@@ -27,6 +27,7 @@ refBar:
   expandList: Expand reference list
   collapseList: Collapse reference list
   removeElementRefTitle: Remove this element reference
+  removeAttachmentTitle: Remove attachment
   defaultElementLabel: Page element
 
 header:
@@ -70,11 +71,32 @@ composer:
   stopHint: Stop generating (keep partial output)
   sendSr: Send
   sendHint: Send message (Enter)
-  queuedCount: "{count} queued"
-  queuedRemove: Remove from queue
-  expandQueue: Expand queued list
-  collapseQueue: Collapse queued list
+  steerSendHint: Send steering message (Enter)
+  queuedCount: "Steering · {count}"
+  queuedHint: Sends right after current step
+  queuedRemove: Remove steering message
+  expandQueue: Expand steering list
+  collapseQueue: Collapse steering list
   reasoningTitle: "Thinking depth: {level}"
+  addAttachment: Attach image or file
+  addAttachmentTooltip: "Attach images or text/code files (paste or drop supported, up to {max} each)"
+  addImage: Attach image
+  addImageTooltip: "Attach images (paste or drop supported, max {max})"
+  removeImage: Remove image
+  attachmentDropHint: Drop images or files to attach
+  imageDropHint: Drop images to attach
+  attachmentProcessing: Processing attachments…
+  imageEncoding: Processing image…
+  imageLimitToast: "Up to {max} images can be attached per message"
+  fileLimitToast: "Up to {max} files can be attached per message"
+  imageDecodeFailed: Could not read this image format
+  fileTooLargeToast: File is too large (2 MB limit per file)
+  fileUnsupportedToast: Unsupported file type (images and text/code files only)
+  fileBinaryToast: Binary files are not supported
+  fileReadFailedToast: Could not read this file
+  fileTruncatedHint: Truncated
+  imageUnsupportedModel: "Model doesn't support images — images will be skipped"
+  imageAttachmentAlt: Attached image
 
 messages:
   welcomeTitle: AI Sidebar
@@ -121,6 +143,28 @@ messages:
   expandSkill: View instructions
   collapseSkill: Hide instructions
   skillInstructions: Skill Instructions
+  imagePreviewTitle: Image preview
+  imagePreviewDesc: Full-size view of attached image
+  imageZoomHint: Click to preview image
+  imageAlt: "Message image {index}"
+  filePreviewTitle: File preview
+  filePreviewDesc: View attached text file content
+  filePreviewTruncated: Content truncated to first 32,000 characters for the model
+  fileClickHint: Click to inspect file
+  attachmentMissing: Attachment unavailable
+  imageFallbackLabel: Image
+  fileFallbackLabel: File
+  activityRunning: Working…
+  activityWaiting: Waiting for your confirmation
+  activityWaitingReply: Waiting for your reply
+  activityStepsDone: "{count} steps"
+  activityStepDoneSingle: 1 step
+  activityToolsDone: "Ran {count} tools"
+  activityToolDoneSingle: Ran 1 tool
+  activityExpand: Expand activity
+  activityCollapse: Collapse activity
+  activityFailedHint: with errors
+  toolNameLabel: "Tool:"
 
 compaction:
   expand: Expand full summary
@@ -480,6 +524,11 @@ appearance:
   lightDesc: Always use light theme
   dark: Dark
   darkDesc: Always use dark theme
+  selectionTitle: Web Interaction
+  selectionToolbarLabel: Selection Quick Bar
+  selectionToolbarDesc: Show floating Explain, Translate, Summarize, and Ask actions when selecting text on web pages
+  selectionEnabled: On
+  selectionDisabled: Off
 
 backup:
   title: Backup & Restore
@@ -513,7 +562,7 @@ gateCard:
 
 sync:
   title: WebDAV Sync
-  desc: Sync settings and chat history across devices via WebDAV (works with any WebDAV service, e.g. Jianguoyun).
+  desc: Sync settings, chat history, and skills across devices via WebDAV (works with any WebDAV service, e.g. Jianguoyun).
   urlLabel: Server URL
   urlPlaceholder: https://dav.jianguoyun.com/dav/
   usernameLabel: Username
@@ -528,9 +577,12 @@ sync:
   encryptWarning: Without encryption, API keys and chat history are stored in plain text on the WebDAV provider.
   upload: Upload
   restore: Restore
-  remoteHint: Uploading overwrites the remote backup; restoring overwrites all local settings and chat history.
+  remoteHint: Uploading overwrites the remote backup; restoring overwrites local settings, chat history, and synced skills.
   restoreConfirmTitle: Restore from WebDAV
-  restoreConfirmDesc: This will overwrite all local settings and chat history with the remote backup ({time}). This action cannot be undone.
+  restoreConfirmDesc: This will overwrite local settings, chat history, and included skills with the remote backup ({time}). This action cannot be undone.
+  restoreConfirmSessions: "Chats: {count}"
+  restoreConfirmSkills: "Skills: {count}"
+  restoreConfirmSkillsLegacy: Older backup without skills — local skills will be kept
   restoreConfirmLocal: "Newest local chat: {time}"
   restoreConfirmSize: "Backup size: {size}"
   restoreConfirm: Restore

@@ -145,6 +145,7 @@ export function isBlankDraft(draft?: SessionDraft | null): boolean {
   if (typeof draft.input === 'string' && draft.input.trim().length > 0) return false;
   if (Array.isArray(draft.refTabs) && draft.refTabs.length > 0) return false;
   if (Array.isArray(draft.pickedElements) && draft.pickedElements.length > 0) return false;
+  if (draft.images?.length || draft.files?.length) return false;
   return true;
 }
 

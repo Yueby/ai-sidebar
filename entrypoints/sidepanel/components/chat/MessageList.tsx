@@ -11,12 +11,10 @@ import {
   Settings as SettingsIcon,
 } from 'lucide-react';
 import type { AssistantMessage, ChatMessage, ToolResultMessage } from '@/lib/types';
-import { messageItemStats } from './MessageItem';
+import { AssistantTurn, MessageItem, messageItemStats } from './MessageItem';
 import { shikiStats } from '@/lib/shiki';
 import type { GateRequest } from '@/entrypoints/sidepanel/gateAdapter';
 import type { QuickPromptsState } from '@/entrypoints/sidepanel/hooks/useQuickPrompts';
-import { EMPTY_USAGE } from '@/lib/storage';
-import { MessageItem } from './MessageItem';
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from '@/components/ui/empty';
 import {
@@ -77,6 +75,7 @@ interface MessageListProps {
 }
 
 const PROMPT_ICONS = [FileText, Lightbulb, HelpCircle, CheckSquare];
+const EMPTY_ASSISTANT_MESSAGES: AssistantMessage[] = [];
 
 /** 门控卡强制可见:审批卡是阻塞式交互(agent 循环挂起等待),出现即强制贴底,
  *  即使用户上翻阅读也拉回,否则卡片落在视口外会造成「转圈圈无卡」死等。
@@ -116,6 +115,13 @@ export function MessageList({
   const filteredMessages = useMemo(() => messages.filter((m) => m.role !== 'toolResult'), [messages]);
   // 尾部 quietTailCount 条 = 刚从 live 接管的 in-flight 消息:跳过入场动画(随消息身份重估)
   const quietFrom = Math.max(0, filteredMessages.length - (quietTailCount ?? 0));
+  const entryAnimationByMessage = useMemo(() => new WeakMap<ChatMessage, boolean>(), [sessionKey]);
+  const compactionTimestamp = compaction?.summaryTimestamp;
+  const tokensBefore = compaction?.tokensBefore;
+  const compactionInfo = useMemo(
+    () => (compactionTimestamp === undefined || tokensBefore === undefined ? null : { tokensBefore }),
+    [compactionTimestamp, tokensBefore],
+  );
 
   const toolResultsByCallId = useMemo(() => {
     const map = new Map<string, ToolResultMessage>();
@@ -126,6 +132,9 @@ export function MessageList({
     }
     return map;
   }, [messages]);
+
+  const turnMessagesCache = useRef(new WeakMap<AssistantMessage, AssistantMessage[]>());
+  const turnToolResultCache = useRef(new WeakMap<AssistantMessage, Map<string, ToolResultMessage>>());
 
   // live 执行卡去重:toolCall 块已随 message_end 物化进转录(in-flight)后,同一调用即从
   // live 卡剔除——否则门控挂起期间同一调用会同时出现「等待确认」块卡与「执行中」live 卡
@@ -150,82 +159,140 @@ export function MessageList({
   const hasLiveContent = Boolean(
     (streamingContent && streamingContent.length > 0) ||
       (streamingThinking && streamingThinking.length > 0) ||
-      (liveToolLabels && liveToolLabels.length > 0)
+      (liveToolLabels && liveToolLabels.length > 0),
   );
 
   const isWaitingForFirstToken = Boolean(
     isStreaming &&
       (messages.length === 0 ||
         messages[messages.length - 1]?.role === 'user' ||
-        messages[messages.length - 1]?.role === 'toolResult')
+        messages[messages.length - 1]?.role === 'toolResult'),
   );
 
   const hasLiveItem = Boolean(isStreaming && (hasLiveContent || isWaitingForFirstToken));
 
-  // 单一统一渲染数组:将 live 流式项并入 filteredMessages 数组末尾,
-  // 消除不同 JSX 槽位导致的卸载/重挂载——live 与物化使用相同 key(`msg-${i}`)并在
-  // 同一个数组槽中协调,物化时仅为 props 更新,彻底杜绝“正文输出完闪一下”
-  const itemsToRender = useMemo(() => {
-    const list: Array<{
-      key: string;
-      messageId: string;
-      message: ChatMessage;
-      isStreaming?: boolean;
-      isCancelled?: boolean;
-      liveThinking?: string;
-      liveToolLabels?: string[];
-      suppressEntryAnimation: boolean;
-      scrollAnchor: boolean;
-      compactionInfo?: { tokensBefore: number } | null;
-    }> = filteredMessages.map((msg, i) => ({
-      key: `msg-${i}`,
-      messageId: `msg-${i}`,
-      message: msg,
-      suppressEntryAnimation: i >= quietFrom,
-      scrollAnchor: msg.role === 'user',
-      compactionInfo:
-        compaction && msg.timestamp === compaction.summaryTimestamp
-          ? { tokensBefore: compaction.tokensBefore }
-          : null,
-    }));
+  // 回合分组: 将同一回合内连续的 assistant 消息聚合为一条 Codex 风格 AssistantTurn，
+  // 历史回合通过 WeakMap 保持 messages 与 toolResults 引用稳定，流式 50ms 刷新不击穿 memo。
+  const baseRows = useMemo(() => {
+    const rows: Array<
+      | {
+          kind: 'user';
+          key: string;
+          messageId: string;
+          message: ChatMessage;
+          suppressEntryAnimation: boolean;
+          compactionInfo: { tokensBefore: number } | null;
+        }
+      | {
+          kind: 'assistant-turn';
+          key: string;
+          messageId: string;
+          messages: AssistantMessage[];
+          toolResults: Map<string, ToolResultMessage> | undefined;
+          calls: Array<{ id: string; name: string }>;
+          hasUnresolvedCall: boolean;
+          suppressEntryAnimation: boolean;
+        }
+    > = [];
 
-    if (hasLiveItem) {
-      list.push({
-        key: `msg-${filteredMessages.length}`,
-        messageId: `msg-${filteredMessages.length}`,
-        message: {
-          role: 'assistant',
-          content: [
-            ...(streamingThinking ? [{ type: 'thinking' as const, thinking: streamingThinking }] : []),
-            ...(streamingContent || !streamingThinking ? [{ type: 'text' as const, text: streamingContent ?? '' }] : []),
-          ],
-          api: 'openai-completions',
-          provider: '',
-          model: '',
-          stopReason: 'stop',
-          usage: EMPTY_USAGE,
-          timestamp: liveTimestampRef.current,
-        } satisfies AssistantMessage,
-        isStreaming: true,
-        isCancelled: isCancelled,
-        liveThinking: streamingThinking,
-        liveToolLabels: liveToolLabels,
-        suppressEntryAnimation: false,
-        scrollAnchor: false,
+    let i = 0;
+    while (i < filteredMessages.length) {
+      const msg = filteredMessages[i]!;
+      if (msg.role !== 'assistant') {
+        const suppressEntryAnimation = entryAnimationByMessage.get(msg) ?? i >= quietFrom;
+        entryAnimationByMessage.set(msg, suppressEntryAnimation);
+        rows.push({
+          kind: 'user',
+          key: `msg-${i}`,
+          messageId: `msg-${i}`,
+          message: msg,
+          suppressEntryAnimation,
+          compactionInfo: msg.timestamp === compactionTimestamp ? compactionInfo : null,
+        });
+        i += 1;
+        continue;
+      }
+
+      const startIdx = i;
+      const rawGroup: AssistantMessage[] = [];
+      while (i < filteredMessages.length && filteredMessages[i]?.role === 'assistant') {
+        rawGroup.push(filteredMessages[i] as AssistantMessage);
+        i += 1;
+      }
+
+      const anchor = rawGroup[0]!;
+      const suppressEntryAnimation = entryAnimationByMessage.get(anchor) ?? startIdx >= quietFrom;
+      entryAnimationByMessage.set(anchor, suppressEntryAnimation);
+
+      // 保持历史回合 messages 数组引用稳定
+      const cachedMsgs = turnMessagesCache.current.get(anchor);
+      const stableMsgs =
+        cachedMsgs &&
+        cachedMsgs.length === rawGroup.length &&
+        cachedMsgs.every((m, idx) => m === rawGroup[idx])
+          ? cachedMsgs
+          : rawGroup;
+      if (stableMsgs !== cachedMsgs) {
+        turnMessagesCache.current.set(anchor, stableMsgs);
+      }
+
+      // 汇总回合内全部 toolCall 并缓存稳定的 toolResults 子集 Map
+      const calls: Array<{ id: string; name: string }> = [];
+      for (const am of stableMsgs) {
+        if (!Array.isArray(am.content)) continue;
+        for (const block of am.content) {
+          if (block.type === 'toolCall') {
+            calls.push({ id: block.id, name: block.name });
+          }
+        }
+      }
+
+      let toolResults: Map<string, ToolResultMessage> | undefined;
+      if (calls.length > 0) {
+        let cached = turnToolResultCache.current.get(anchor);
+        if (
+          !cached ||
+          cached.size !== calls.filter(({ id }) => toolResultsByCallId.has(id)).length ||
+          calls.some(({ id }) => cached?.get(id) !== toolResultsByCallId.get(id))
+        ) {
+          cached = new Map<string, ToolResultMessage>();
+          for (const { id } of calls) {
+            const res = toolResultsByCallId.get(id);
+            if (res) cached.set(id, res);
+          }
+          turnToolResultCache.current.set(anchor, cached);
+        }
+        toolResults = cached;
+      }
+
+      rows.push({
+        kind: 'assistant-turn',
+        key: `turn-${startIdx}`,
+        messageId: `turn-${startIdx}`,
+        messages: stableMsgs,
+        toolResults,
+        calls,
+        hasUnresolvedCall: calls.some(({ id }) => !toolResults?.has(id)),
+        suppressEntryAnimation,
       });
     }
 
-    return list;
+    return rows;
   }, [
     filteredMessages,
-    hasLiveItem,
-    streamingContent,
-    streamingThinking,
-    isCancelled,
-    liveToolLabels,
+    toolResultsByCallId,
     quietFrom,
-    compaction,
+    entryAnimationByMessage,
+    compactionTimestamp,
+    compactionInfo,
   ]);
+
+  const tailIsAssistantTurn =
+    baseRows.length > 0 && baseRows[baseRows.length - 1]?.kind === 'assistant-turn';
+  const showStandaloneLiveTurn = hasLiveItem && !tailIsAssistantTurn;
+  const renderedRowCount = baseRows.length + (showStandaloneLiveTurn ? 1 : 0);
+
+  const gateToolName = gateRequest?.kind === 'ask' ? 'ask_user' : gateRequest?.toolName;
 
   // 性能汇总累计(仅 DEV):每个回合结束打一行,便于直接复制(不必在每 2s 行里翻找)
   const perfRunRef = useRef<{ renders: number; shikiCalls: number; shikiMs: number; peakItems: number; startedAt: number } | null>(null);
@@ -236,7 +303,7 @@ export function MessageList({
     if (isStreaming) {
       const run =
         perfRunRef.current ?? { renders: 0, shikiCalls: 0, shikiMs: 0, peakItems: 0, startedAt: Date.now() };
-      run.peakItems = Math.max(run.peakItems, itemsToRender.length);
+      run.peakItems = Math.max(run.peakItems, renderedRowCount);
       perfRunRef.current = run;
       return;
     }
@@ -248,7 +315,7 @@ export function MessageList({
       `[perf] 汇总 items峰值=${run.peakItems} renders=${run.renders} renders每秒=${Math.round(run.renders / secs)} ` +
         `shikiCalls=${run.shikiCalls} shikiMs=${Math.round(run.shikiMs)} 历时=${secs.toFixed(1)}s`,
     );
-  }, [isStreaming, itemsToRender.length]);
+  }, [isStreaming, renderedRowCount]);
 
   // 性能诊断(仅 DEV):流式期间每 2s 汇报渲染压力,用于验证「回复时卡顿」是否真的被压下去。
   // 期望:rendersIn2s ≈ flush 次数(live 一项),shikiCalls ≈ 0(逐字揭示期间不高亮),历史项不动。
@@ -272,17 +339,17 @@ export function MessageList({
         run.renders += now.renders - prev.renders;
         run.shikiCalls += now.calls - prev.calls;
         run.shikiMs += now.ms - prev.ms;
-        run.peakItems = Math.max(run.peakItems, itemsToRender.length);
+        run.peakItems = Math.max(run.peakItems, renderedRowCount);
       }
       // 单行字符串:对象在 DevTools 里会折叠成 Object,粘贴出来一个数字都没有
       console.info(
-        `[perf] 2s items=${itemsToRender.length} renders=${now.renders - prev.renders} ` +
+        `[perf] 2s items=${renderedRowCount} renders=${now.renders - prev.renders} ` +
           `shikiCalls=${now.calls - prev.calls} shikiHits=${now.hits - prev.hits} shikiMs=${Math.round(now.ms - prev.ms)}`,
       );
       prev = now;
     }, 2000);
     return () => clearInterval(timer);
-  }, [isStreaming, itemsToRender.length]);
+  }, [isStreaming, renderedRowCount]);
 
   return (
     <div className="relative flex flex-1 min-h-0 flex-col overflow-hidden bg-background">
@@ -432,30 +499,88 @@ export function MessageList({
                   复用同一 MessageItem 实例(live 槽键 = 未来物化位置);若 pi 升级改变此行为
                   (消息对象在转写间重建),流式交接会重现闪烁。 */}
               <MessageScrollerContent className="gap-1 pb-12">
-                {itemsToRender.map((item) => (
+                {baseRows.map((row, idx) => {
+                  if (row.kind === 'user') {
+                    return (
+                      <MessageScrollerItem
+                        key={row.key}
+                        messageId={row.messageId}
+                        scrollAnchor
+                      >
+                        <MessageItem
+                          message={row.message}
+                          suppressEntryAnimation={row.suppressEntryAnimation}
+                          sessionKey={sessionKey}
+                          compactionInfo={row.compactionInfo}
+                          onEditResend={onEditResend}
+                          canEdit={canEditMessage ?? !gateRequest}
+                        />
+                      </MessageScrollerItem>
+                    );
+                  }
+
+                  const isTailTurn = idx === baseRows.length - 1;
+                  const attachLive = isTailTurn && Boolean(isStreaming);
+                  const rowGateRequest =
+                    gateRequest &&
+                    (attachLive ||
+                      row.calls.some(({ id, name }) =>
+                        gateRequest.toolCallId
+                          ? id === gateRequest.toolCallId
+                          : name === gateToolName && !row.toolResults?.has(id),
+                      ))
+                      ? gateRequest
+                      : undefined;
+
+                  return (
+                    <MessageScrollerItem
+                      key={row.key}
+                      messageId={row.messageId}
+                      scrollAnchor={false}
+                    >
+                      <AssistantTurn
+                        messages={row.messages}
+                        toolResults={row.toolResults}
+                        isStreaming={attachLive}
+                        isCancelled={attachLive ? isCancelled : false}
+                        streamingContent={attachLive ? streamingContent : undefined}
+                        streamingThinking={attachLive ? streamingThinking : undefined}
+                        activeToolNames={
+                          row.hasUnresolvedCall || attachLive ? activeToolLabels : undefined
+                        }
+                        liveToolLabels={attachLive ? liveToolLabels : undefined}
+                        activeGateRequest={rowGateRequest}
+                        pendingGateTotal={rowGateRequest ? pendingGateTotal : undefined}
+                        sessionKey={sessionKey}
+                        suppressEntryAnimation={row.suppressEntryAnimation}
+                        liveTimestamp={attachLive ? liveTimestampRef.current : undefined}
+                      />
+                    </MessageScrollerItem>
+                  );
+                })}
+
+                {showStandaloneLiveTurn && (
                   <MessageScrollerItem
-                    key={item.key}
-                    messageId={item.messageId}
-                    scrollAnchor={item.scrollAnchor}
+                    key={`turn-${filteredMessages.length}`}
+                    messageId={`turn-${filteredMessages.length}`}
+                    scrollAnchor={false}
                   >
-                    <MessageItem
-                      message={item.message}
-                      toolResults={toolResultsByCallId}
-                      activeToolNames={item.isStreaming ? undefined : activeToolLabels}
-                      activeGateRequest={gateRequest}
-                      pendingGateTotal={pendingGateTotal}
-                      suppressEntryAnimation={item.suppressEntryAnimation}
+                    <AssistantTurn
+                      messages={EMPTY_ASSISTANT_MESSAGES}
+                      isStreaming
+                      isCancelled={isCancelled}
+                      streamingContent={streamingContent}
+                      streamingThinking={streamingThinking}
+                      activeToolNames={activeToolLabels}
+                      liveToolLabels={liveToolLabels}
+                      activeGateRequest={gateRequest ?? undefined}
+                      pendingGateTotal={gateRequest ? pendingGateTotal : undefined}
                       sessionKey={sessionKey}
-                      compactionInfo={item.compactionInfo}
-                      onEditResend={onEditResend}
-                      canEdit={canEditMessage}
-                      isStreaming={item.isStreaming}
-                      isCancelled={item.isCancelled}
-                      liveThinking={item.liveThinking}
-                      liveToolLabels={item.liveToolLabels}
+                      suppressEntryAnimation={false}
+                      liveTimestamp={liveTimestampRef.current}
                     />
                   </MessageScrollerItem>
-                ))}
+                )}
               </MessageScrollerContent>
             </MessageScrollerViewport>
             {/* 回到底按钮:官方件自带 active 态(离底出现/贴底隐藏) */}

@@ -27,7 +27,7 @@ import {
   setAgentOverrides,
   sessionAgentFor,
   disposeAllSessionAgents,
-  enqueueSessionFollowUp,
+  enqueueSessionSteering,
   cancelQueuedMessage,
   clearSessionQueue,
 } from '../lib/agent';
@@ -322,9 +322,9 @@ test('R04:逐条取消排队消息 —— 目标不消费,其余保持 FIFO', as
   const keep1 = createUserMessage('keep-1');
   const drop = createUserMessage('drop-2');
   const keep3 = createUserMessage('keep-3');
-  enqueueSessionFollowUp('r04', keep1);
-  enqueueSessionFollowUp('r04', drop);
-  enqueueSessionFollowUp('r04', keep3);
+  enqueueSessionSteering('r04', keep1);
+  enqueueSessionSteering('r04', drop);
+  enqueueSessionSteering('r04', keep3);
   assert.equal(cancelQueuedMessage('r04', drop), true, '找到并取消目标');
 
   releaseFirst!();
@@ -354,7 +354,7 @@ test('R04:取消已消费消息 → 不动队列(不混淆)', async () => {
   const run = runAgentTurn({ ...baseOptions('r04b', createUserMessage('first')), history: [] });
   await firstStartedPromise;
   const consumed = createUserMessage('will-be-consumed');
-  enqueueSessionFollowUp('r04b', consumed);
+  enqueueSessionSteering('r04b', consumed);
   releaseFirst!();
   // 等它被消费(进入转录)
   await new Promise((r) => setTimeout(r, 30));
@@ -395,7 +395,7 @@ test('R15:排队消息的新 refs 在本消费轮的白名单里(不再滞后一
     tabs: [{ tabId: 9, title: 'RefPage', url: 'https://ref.example', focused: true }],
     elements: [],
   };
-  enqueueSessionFollowUp('r15', createUserMessage('queued-with-refs', refs));
+  enqueueSessionSteering('r15', createUserMessage('queued-with-refs', refs));
   releaseFirst!();
   await run;
 
@@ -432,7 +432,7 @@ test('R19:技能正文进入转录才标已载入;排队后被停止不标', asy
   ]);
   const run = runAgentTurn({ ...baseOptions('r19-queued', createUserMessage('first')), history: [] });
   await firstStartedPromise;
-  enqueueSessionFollowUp(
+  enqueueSessionSteering(
     'r19-queued',
     createUserMessage('<skill_content name="queued-skill">\nQUEUED-BODY\n</skill_content>'),
   );

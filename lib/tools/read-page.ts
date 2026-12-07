@@ -10,6 +10,8 @@ import {
   type RefTab,
 } from '../pageContext';
 import { renderA11yTree } from '../a11yTree';
+import { captureCrossOriginFramesAxTrees } from '../cdp';
+import { renderCrossOriginFrameTrees } from '../cdpAxTree';
 import { continuationHint, isThinText, thinResultNote } from '../pageTextWindow';
 
 /** 首次抽取过薄(SPA 未渲染完)时的自动重试节奏:有界、总时长封顶,避免模型自己摸索“再等等再读” */
@@ -58,6 +60,12 @@ const READ_PAGE_PARAMS = Type.Object({
   maxLines: Type.Optional(
     Type.Number({ description: "Maximum tree lines to return (default 300)." }),
   ),
+  includeCrossOriginFrames: Type.Optional(
+    Type.Boolean({
+      description:
+        "Tree mode only (default false). Set true when you explicitly need cross-origin iframe content from the tab. This attaches the Chrome debugger briefly and displays Chrome's debugging banner.",
+    }),
+  ),
   offset: Type.Optional(
     Type.Number({
       description:
@@ -79,7 +87,7 @@ export function createReadPageToolDefinition(
     description:
       "Read the title, URL and main text content of a user-referenced browser tab. Call this with the corresponding tabId when the user's question may relate to a referenced page or needs its content. Pass mode: 'tree' for structure (navigation, forms, lists, tables, named links/buttons with their ordinal) and the default mode: 'text' for prose. Long pages are truncated from the head by default — pass section: 'tail' to keep the END of the content (e.g. the latest messages in a chat), or use the offset reported in a truncated result to read further. If the content comes back nearly empty the tool retries briefly by itself (client-rendered pages); if it stays empty, the page may still be loading or not extractable — say so rather than retrying the same tabId repeatedly. On tile grids (store fronts, listings, galleries) text extraction can separate prices or labels from the item names they belong to; in that case use search_element to list the links/buttons with their accessible names, or read a specific item page, instead of guessing which name belongs to which price. If the user's message contains a picked element and the question points at it, prefer read_element.",
     parameters: READ_PAGE_PARAMS,
-    execute: async (_toolCallId, args) => {
+    execute: async (_toolCallId, args, signal) => {
       const tabId = args?.tabId;
       if (
         typeof tabId !== 'number' ||
@@ -120,6 +128,21 @@ export function createReadPageToolDefinition(
         const truncatedNote = tree.truncated
           ? `\n\n(Note: only the first ${nodes.length} of ${tree.total} nodes were collected — pass root to scope a subtree.)`
           : '';
+        let frameSection = '';
+        if (args.includeCrossOriginFrames === true) {
+          const frames = await captureCrossOriginFramesAxTrees(tabId, signal);
+          if (frames?.length) {
+            const frameText = renderCrossOriginFrameTrees(frames, { maxLinesPerFrame: maxLines, maxDepth });
+            frameSection = '\n\n<cross-origin-frames>\n' + frameText + '\n</cross-origin-frames>' +
+              '\n\n(Note: cross-origin frame trees are for reading. Use open_page to work with a frame in its own tab.)';
+          } else {
+            frameSection = frames
+              ? '\n\n(Note: Chrome reported no cross-origin frames through this debugger session. Use open_page with the frame URL if available.)'
+              : '\n\n(Note: cross-origin frame trees could not be read through the Chrome debugger. Use open_page with the frame URL if available.)';
+          }
+        } else if (nodes.some((node) => node.role === 'iframe' && node.note?.startsWith('cross-origin iframe'))) {
+          frameSection = '\n\n(Note: pass includeCrossOriginFrames: true to inspect cross-origin iframes, or use open_page with a frame URL.)';
+        }
         return {
           content: [
             {
@@ -132,7 +155,7 @@ export function createReadPageToolDefinition(
                 treeText +
                 '\n</tree>' +
                 '\n\n(Use click_element / fill_element with the same role, accessible name and [n] ordinal to act on the INTERACTIVE nodes listed here (buttons, links, text fields and similar) — those names and ordinals come from the same enumeration the action tools use, so they can be copied as-is. Non-interactive nodes (headings, paragraphs, regions, plain text) are structure only: they cannot be addressed by role + name — read them from this tree, or re-read them with read_element via their #id / CSS selector. Nodes marked [hidden] are present but not visible, and cannot be acted on until they are revealed. Nodes with the role clickable have no ARIA role but respond to clicks — address them the same way, by role clickable plus the name and ordinal shown here.)' +
-                truncatedNote,
+                truncatedNote + frameSection,
             },
           ],
           details: { title: tree.title, url: tree.url, mode: 'tree', nodes: nodes.length, total: tree.total },
