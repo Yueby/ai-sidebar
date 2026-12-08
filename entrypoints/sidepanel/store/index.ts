@@ -27,7 +27,7 @@ const createAppSlices: StateCreator<AppStore> = (set, get) => ({
   ...createGateSlice(set, get),
   ...createErrorSlice(set),
   ...createSessionSlice(set, get),
-  ...createSettingsSlice(set),
+  ...createSettingsSlice(set, get),
   ...createChatSlice(set),
 });
 
@@ -54,13 +54,13 @@ setRuntimeStateSink((sessionId, snapshot, active) => {
   useAppStore.getState().syncRun(sessionId, snapshot, active);
 });
 
-// 实时会话审批模式策略读取器:用请求 sessionId 查最新 store 状态,严禁用 activeSessionId
+// 实时全局审批模式策略读取器:按全局 settings.approvalMode 判定,同时校验 sessionId 合法性
 setGatePolicyReader((sessionId: string) => {
   if (!sessionId) return undefined;
   const state = useAppStore.getState();
-  if (!state.loaded && state.sessions.length === 0) return { mode: 'ask' };
-  const session = state.sessions.find((s) => s.id === sessionId);
-  return session ? { mode: session.approvalMode === 'full' ? 'full' : 'ask' } : undefined;
+  const mode = state.settings.approvalMode === 'full' ? 'full' : 'ask';
+  if (!state.loaded && state.sessions.length === 0) return { mode };
+  return state.sessions.some((s) => s.id === sessionId) ? { mode } : undefined;
 });
 
 // 跨异步写路径持久化模式协调器: 拦截所有 saveSession 调用，确保旧快照永远不会覆盖最新模式

@@ -31,6 +31,7 @@ import { useFollowUpSuggestions } from './hooks/useFollowUpSuggestions';
 import { useSelectionAction } from './hooks/useSelectionAction';
 import { resolveAiLanguage } from '@/lib/language';
 import { clearPendingDraftSaves, clearSessionModeState } from './store/sessionSlice';
+import { clearApprovalModeState } from './store/settingsSlice';
 import { replaceAllSessions } from '@/lib/sessionStore';
 import { replaceAllSkills } from '@/lib/skillStore';
 import { clearAllLoadedSkills } from '@/lib/skillRuntime';
@@ -553,6 +554,7 @@ export default function App() {
       // 防 400ms 防抖窗口内的旧会话对象在恢复后落盘回滚(major-4)
       clearPendingDraftSaves();
       clearSessionModeState();
+      clearApprovalModeState();
       gate.resetGates();
       const store = useAppStore.getState();
       // 远端文件可能被手改/损坏:入库前与本地入口同标准清洗
@@ -943,11 +945,8 @@ export default function App() {
             followUpSuggestions={followUps.suggestions}
             onSelectFollowUp={handleSelectPrompt}
             settings={settings}
-            approvalMode={currentSession?.approvalMode ?? 'ask'}
-            onSetApprovalMode={(mode) => {
-              if (!currentSession?.id) return Promise.resolve(false);
-              return useAppStore.getState().setSessionApprovalMode(currentSession.id, mode);
-            }}
+            approvalMode={settings.approvalMode}
+            onSetApprovalMode={(mode) => useAppStore.getState().setApprovalMode(mode)}
             sessionId={currentSession?.id ?? null}
             onSelectModel={handleSelectModel}
             onChangeReasoningLevel={handleChangeReasoningLevel}

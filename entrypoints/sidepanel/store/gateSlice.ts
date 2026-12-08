@@ -31,8 +31,8 @@ export interface GateSlice {
   denyGate: (sessionId: string, requestId: string) => void;
   answerGate: (sessionId: string, requestId: string, answer?: string) => void;
   cancelGate: (sessionId: string, requestId: string) => void;
-  /** 模式变更冲销:仅撤销本会话 confirm 门控,ask_user 提问保留 */
-  dismissConfirmGates: (sessionId: string) => void;
+  /** 模式变更冲销:无参 = 全局撤销所有会话 confirm 门控;传会话 = 仅该会话;ask_user 提问均保留 */
+  dismissConfirmGates: (sessionId?: string) => void;
   /** 冲销挂起门控(安全拒绝):无参 = 全部;传会话 = 仅该会话 */
   dismissPendingGates: (sessionId?: string) => void;
   /** 冲销 + 重置计数:无参 = 全部;传会话 = 仅该会话(会话切换/删除用) */
@@ -108,6 +108,20 @@ export function createGateSlice(set: SliceSet, get: SliceGet): GateSlice {
 
     dismissConfirmGates: (sessionId) => {
       notifySessionApprovalModeChanged(sessionId);
+      if (sessionId === undefined) {
+        const allGates = get().gates;
+        const removed: ActiveGate[] = [];
+        const remaining: Record<string, ActiveGate> = {};
+        for (const [sid, gate] of Object.entries(allGates)) {
+          if (gate.request.kind === 'confirm') removed.push(gate);
+          else remaining[sid] = gate;
+        }
+        if (removed.length > 0) {
+          set({ gates: remaining });
+          for (const gate of removed) gate.resolve({ kind: 'confirm', approved: false });
+        }
+        return;
+      }
       const gate = get().gates[sessionId];
       if (gate && gate.request.kind === 'confirm') {
         set((s) => {

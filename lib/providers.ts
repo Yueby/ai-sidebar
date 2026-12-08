@@ -1,4 +1,3 @@
-import { i18n } from '#i18n';
 import type { ApiType, ModelConfig, ProviderConfig, ReasoningLevel, Settings } from './types';
 import { REASONING_LEVELS } from './types';
 
@@ -9,18 +8,23 @@ export const API_TYPE_OPTIONS: Array<{
 }> = [
   {
     value: 'openai-completions',
-    label: i18n.t('apiType.openaiCompletions'),
+    label: 'OpenAI Chat Completions',
     defaultBaseUrl: 'https://api.openai.com/v1',
   },
   {
     value: 'openai-responses',
-    label: i18n.t('apiType.openaiResponses'),
+    label: 'OpenAI Responses',
     defaultBaseUrl: 'https://api.openai.com/v1',
   },
   {
     value: 'anthropic-messages',
-    label: i18n.t('apiType.anthropicMessages'),
+    label: 'Anthropic Messages',
     defaultBaseUrl: 'https://api.anthropic.com',
+  },
+  {
+    value: 'google-generative-ai',
+    label: 'Google Gemini',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
   },
 ];
 
@@ -33,8 +37,22 @@ export function normalizeBaseUrl(api: ApiType, url: string): string {
   let base = url.trim().replace(/\/+$/, '');
   if (api === 'anthropic-messages') {
     base = base.replace(/\/v1$/, '');
+  } else if (api === 'google-generative-ai') {
+    base = base.replace(/\/v1(?:beta)?$/i, '');
   }
   return base;
+}
+
+/** pi-ai 自定义 Gemini 端点需要在 baseUrl 中显式带上 API 版本。 */
+export function resolveGeminiRequestBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  const root = normalizeBaseUrl('google-generative-ai', trimmed);
+  if (!root) return '';
+  const host = URL.canParse(root) ? new URL(root).hostname : '';
+  const version = /\/v1beta$/i.test(trimmed) || host === 'generativelanguage.googleapis.com'
+    ? 'v1beta'
+    : 'v1';
+  return `${root}/${version}`;
 }
 
 export function apiTypeLabel(api: ApiType): string {
@@ -46,6 +64,7 @@ export const DEFAULT_SETTINGS: Settings = {
   activeProviderId: null,
   activeModelId: null,
   appearance: 'system',
+  approvalMode: 'ask',
   titleModel: null,
   quickPromptModel: null,
   language: null,
@@ -100,7 +119,26 @@ export function getModelReasoningLevels(m: ModelConfig): ReasoningLevel[] {
   return valid.length > 0 ? valid : ['low', 'medium', 'high'];
 }
 
-/** 全局思考等级对该模型的生效值:不支持则回退 off */
+export function canModelDisableReasoning(m: ModelConfig): boolean {
+  return m.canDisableReasoning !== false;
+}
+
+export function getDefaultReasoningLevel(m: ModelConfig): ReasoningLevel {
+  if (!m.reasoning || canModelDisableReasoning(m)) return 'off';
+  const levels = getModelReasoningLevels(m);
+  return levels.includes('medium') ? 'medium' : (levels[0] ?? 'medium');
+}
+
+export function getSelectableReasoningLevels(m: ModelConfig): ReasoningLevel[] {
+  const levels = getModelReasoningLevels(m);
+  return REASONING_LEVELS.filter((level) =>
+    level === 'off' ? canModelDisableReasoning(m) : levels.includes(level),
+  );
+}
+
+/** 全局思考等级对该模型的生效值:不支持则回退模型默认档 */
 export function resolveReasoningLevel(m: ModelConfig, level: ReasoningLevel): ReasoningLevel {
-  return getModelReasoningLevels(m).includes(level) ? level : 'off';
+  if (!m.reasoning) return 'off';
+  if (getModelReasoningLevels(m).includes(level)) return level;
+  return getDefaultReasoningLevel(m);
 }

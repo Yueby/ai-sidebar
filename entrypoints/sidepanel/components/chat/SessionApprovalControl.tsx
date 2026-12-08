@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useRef, useSyncExternalStore } from 'react';
+import React, { useState, useRef, useSyncExternalStore } from 'react';
 import { i18n } from '#i18n';
 import { Shield, ShieldAlert, ChevronDown } from 'lucide-react';
 import type { SessionApprovalMode } from '@/lib/types';
-import { isSessionModeDirty, subscribeSessionModeDirty } from '@/entrypoints/sidepanel/store/sessionSlice';
+import { isApprovalModeDirty, subscribeApprovalModeDirty } from '@/entrypoints/sidepanel/store/settingsSlice';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
@@ -27,51 +27,39 @@ import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip
 import { toast } from '@/components/ui/toast';
 
 interface SessionApprovalControlProps {
-  sessionId: string | null;
+  /** 保留可选签名兼容旧调用方;权限模式已升级为全局持久化设置 */
+  sessionId?: string | null;
   mode: SessionApprovalMode;
   onSetMode: (mode: SessionApprovalMode) => Promise<boolean>;
   disabled?: boolean;
 }
 
 export function SessionApprovalControl({
-  sessionId,
   mode = 'ask',
   onSetMode,
   disabled = false,
 }: SessionApprovalControlProps) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const targetSessionIdRef = useRef<string | null>(sessionId);
   const opCounterRef = useRef(0);
   const pendingUpgradeRef = useRef(false);
 
   const isDirty = useSyncExternalStore(
-    subscribeSessionModeDirty,
-    () => (sessionId ? isSessionModeDirty(sessionId) : false),
+    subscribeApprovalModeDirty,
+    isApprovalModeDirty,
   );
 
-  // 会话切换后不串 session: 切换会话时自动关闭弹窗并重置 pending 态
-  useEffect(() => {
-    targetSessionIdRef.current = sessionId;
-    opCounterRef.current++;
-    pendingUpgradeRef.current = false;
-    setDialogOpen(false);
-    setIsSaving(false);
-  }, [sessionId]);
-
   const handleSelectMode = (newMode: SessionApprovalMode) => {
-    if (disabled || !sessionId) return;
+    if (disabled) return;
 
     if (newMode === 'full') {
       if (mode === 'full') return;
-      targetSessionIdRef.current = sessionId;
       setDialogOpen(true);
       return;
     }
 
     // newMode === 'ask':
     // 允许取消正在在途升档的 full，也允许因 dirty 或重试需要对当前已是 ask 再次调用 onSetMode('ask')
-    targetSessionIdRef.current = sessionId;
     if (dialogOpen) setDialogOpen(false);
     if (pendingUpgradeRef.current) {
       pendingUpgradeRef.current = false;
@@ -92,27 +80,26 @@ export function SessionApprovalControl({
   };
 
   const handleConfirmFull = async () => {
-    if (pendingUpgradeRef.current || !sessionId || targetSessionIdRef.current !== sessionId) {
+    if (pendingUpgradeRef.current) {
       setDialogOpen(false);
       return;
     }
-    const capturedSessionId = sessionId;
     const opId = ++opCounterRef.current;
     pendingUpgradeRef.current = true;
     setIsSaving(true);
     try {
       const success = await onSetMode('full');
-      if (opCounterRef.current === opId && targetSessionIdRef.current === capturedSessionId) {
+      if (opCounterRef.current === opId) {
         if (!success) {
           toast.error(i18n.t('approvalMode.failedToast'));
         }
       }
     } catch {
-      if (opCounterRef.current === opId && targetSessionIdRef.current === capturedSessionId) {
+      if (opCounterRef.current === opId) {
         toast.error(i18n.t('approvalMode.failedToast'));
       }
     } finally {
-      if (opCounterRef.current === opId && targetSessionIdRef.current === capturedSessionId) {
+      if (opCounterRef.current === opId) {
         pendingUpgradeRef.current = false;
         setIsSaving(false);
         setDialogOpen(false);
@@ -121,7 +108,6 @@ export function SessionApprovalControl({
   };
 
   const handleCancelDialog = () => {
-    const capturedSessionId = sessionId;
     const wasSaving = pendingUpgradeRef.current;
     pendingUpgradeRef.current = false;
     opCounterRef.current++;
@@ -129,7 +115,7 @@ export function SessionApprovalControl({
     setDialogOpen(false);
 
     // 如果在保存 pending 期间点击取消，必须向 store 发出 ask 意图，打断或撤销在途 full
-    if (wasSaving && capturedSessionId && targetSessionIdRef.current === capturedSessionId) {
+    if (wasSaving) {
       void (async () => {
         try {
           const success = await onSetMode('ask');
@@ -142,8 +128,6 @@ export function SessionApprovalControl({
       })();
     }
   };
-
-  if (!sessionId) return null;
 
   return (
     <>

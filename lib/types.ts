@@ -2,7 +2,7 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from '@earendil
 import type { RefTab } from './pageContext';
 
 /** 接口协议类型,与 pi-ai 的 KnownApi 对齐 */
-export type ApiType = 'openai-completions' | 'openai-responses' | 'anthropic-messages';
+export type ApiType = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
 
 export interface ModelConfig {
   id: string;
@@ -13,6 +13,8 @@ export interface ModelConfig {
   tools?: boolean;
   vision?: boolean;
   reasoning?: boolean;
+  /** Whether this reasoning model allows disabling thinking (default true; false hides "off" and sets thinkingLevelMap.off = null) */
+  canDisableReasoning?: boolean;
   /** 该模型支持的思考等级(不含 off;空/缺省回退默认三档 low/medium/high) */
   reasoningLevels?: ReasoningLevel[];
   /** 参数由 models.dev 自动预填过 */
@@ -107,6 +109,8 @@ export interface Settings {
   activeModelId: string | null;
   /** 外观主题:跟随系统 / 浅色 / 深色 */
   appearance: AppearanceMode;
+  /** 全局操作审批模式:ask=敏感操作逐次确认;full=全部聊天(含新建)免审批自动执行,持久化保存 */
+  approvalMode: SessionApprovalMode;
   /** 会话标题生成模型;null = 跟随对话模型 */
   titleModel: AuxModelRef | null;
   /** 新会话推荐快捷指令生成模型;null = 跟随对话模型 */

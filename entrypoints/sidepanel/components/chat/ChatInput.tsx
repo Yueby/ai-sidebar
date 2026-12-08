@@ -47,7 +47,7 @@ import { SLASH_COMMANDS, type SlashCommand } from '@/lib/slashCommands';
 import { listSkills } from '@/lib/skillStore';
 import { useAppStore } from '../../store';
 import type { ContextUsage } from '@/lib/contextTokens';
-import { getModelReasoningLevels, resolveReasoningLevel } from '@/lib/providers';
+import { getSelectableReasoningLevels, resolveReasoningLevel } from '@/lib/providers';
 import type { SessionApprovalMode } from '@/lib/types';
 import { SessionApprovalControl } from './SessionApprovalControl';
 import { listCandidateTabs, getActiveTabMeta, type RefTab } from '@/lib/pageContext';
@@ -165,14 +165,6 @@ function isFileDragEvent(dataTransfer: DataTransfer | null): boolean {
   if (!dataTransfer) return false;
   return Array.from(dataTransfer.types).includes('Files');
 }
-
-// 菜单展示顺序:按档位升序(能力数组顺序来自模型配置,不保证有序;未知档沉底)
-const REASONING_DISPLAY_ORDER: ReasoningLevel[] = ['off', 'low', 'medium', 'high', 'max'];
-const sortReasoningLevels = (levels: ReasoningLevel[]): ReasoningLevel[] =>
-  [...levels].sort(
-    (a, b) =>
-      (REASONING_DISPLAY_ORDER.indexOf(a) + 1 || 99) - (REASONING_DISPLAY_ORDER.indexOf(b) + 1 || 99),
-  );
 
 /**
  * 执行技能命令分发: 首 await 前捕获 sessionId, 检查技能新鲜度, 校验目标会话存活状态后外发 (R06)。
@@ -754,13 +746,15 @@ export function ChatInput({
   // 所有包含可用模型的提供商列表（用于模型切换下拉分组）
   const providersWithModels = settings.providers.filter((p) => p.models.length > 0);
 
-  // Resolve dynamic reasoning levels supported by this model
-  const supportedLevels: ReasoningLevel[] = activeModel ? getModelReasoningLevels(activeModel) : [];
+  // Resolve dynamic selectable reasoning levels for this model (respects canDisableReasoning)
+  const selectableLevels: ReasoningLevel[] = activeModel ? getSelectableReasoningLevels(activeModel) : [];
   const effectiveReasoningLevel = activeModel
     ? resolveReasoningLevel(activeModel, settings.reasoningLevel)
     : 'off';
   const currentReasoningShort =
     REASONING_LABEL_MAP(effectiveReasoningLevel).short;
+  const currentReasoningFull =
+    REASONING_LABEL_MAP(effectiveReasoningLevel).full;
 
   // Dropdown menu content for the unified [+] add menu
   const renderAddTabMenuContent = (align: 'start' | 'end' = 'start') => (
@@ -1315,77 +1309,86 @@ export function ChatInput({
               </Button>
             )}
 
-            {/* 3. Reasoning Level Dropdown (Only if model supports reasoning) */}
+            {/* 3. Reasoning Level Control (Only if model supports reasoning) */}
             {supportsReasoning && (
-              <DropdownMenu>
+              selectableLevels.length <= 1 ? (
                 <Tooltip>
                   <TooltipTrigger
                     render={
-                      <DropdownMenuTrigger
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-1.5 text-[11px] gap-1 text-muted-foreground hover:text-foreground shrink-0 font-normal"
-                            aria-label={i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}
-                          />
-                        }
+                      <span
+                        className="h-6 px-1.5 inline-flex items-center gap-1 text-[11px] text-muted-foreground select-none shrink-0"
+                        aria-label={i18n.t('composer.reasoningFixedTitle', { level: currentReasoningFull })}
                       />
                     }
                   >
                     <Brain className="size-3.5 shrink-0" />
                     <span>{currentReasoningShort}</span>
-                    <ChevronDown className="size-3 shrink-0 opacity-50" />
                   </TooltipTrigger>
                   <TooltipContent side="top">
-                    {i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}
+                    {i18n.t('composer.reasoningFixedTitle', { level: currentReasoningFull })}
                   </TooltipContent>
                 </Tooltip>
-                <DropdownMenuContent align="start" className="w-36">
-                  <DropdownMenuGroup>
-                  <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">
-                    {i18n.t('composer.thinkingDepth')}
-                  </DropdownMenuLabel>
-                  </DropdownMenuGroup>
+              ) : (
+                <DropdownMenu>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <DropdownMenuTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-6 px-1.5 text-[11px] gap-1 text-muted-foreground hover:text-foreground shrink-0 font-normal"
+                              aria-label={i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}
+                            />
+                          }
+                        />
+                      }
+                    >
+                      <Brain className="size-3.5 shrink-0" />
+                      <span>{currentReasoningShort}</span>
+                      <ChevronDown className="size-3 shrink-0 opacity-50" />
+                    </TooltipTrigger>
+                    <TooltipContent side="top">
+                      {i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}
+                    </TooltipContent>
+                  </Tooltip>
+                  <DropdownMenuContent align="start" className="w-36">
+                    <DropdownMenuGroup>
+                      <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">
+                        {i18n.t('composer.thinkingDepth')}
+                      </DropdownMenuLabel>
+                    </DropdownMenuGroup>
 
-                  {/* Off option */}
-                  <DropdownMenuItem
-                    onClick={() => onChangeReasoningLevel('off')}
-                    className="flex items-center justify-between text-xs"
-                  >
-                    <span>{i18n.t('composer.thinkingOff')}</span>
-                    {effectiveReasoningLevel === 'off' && <Check className="size-3.5 shrink-0" />}
-                  </DropdownMenuItem>
-
-                  {/* Supported levels */}
-                  {sortReasoningLevels(supportedLevels).map((lvl) => {
-                    const isSelected = effectiveReasoningLevel === lvl;
-                    const label = REASONING_LABEL_MAP(lvl).full;
-                    return (
-                      <DropdownMenuItem
-                        key={lvl}
-                        onClick={() => onChangeReasoningLevel(lvl)}
-                        className="flex items-center justify-between text-xs"
-                      >
-                        <span>{label}</span>
-                        {isSelected && <Check className="size-3.5 shrink-0" />}
-                      </DropdownMenuItem>
-                    );
-                  })}
-                </DropdownMenuContent>
-              </DropdownMenu>
+                    {selectableLevels.map((lvl) => {
+                      const isSelected = effectiveReasoningLevel === lvl;
+                      const label =
+                        lvl === 'off'
+                          ? i18n.t('composer.thinkingOff')
+                          : REASONING_LABEL_MAP(lvl).full;
+                      return (
+                        <DropdownMenuItem
+                          key={lvl}
+                          onClick={() => onChangeReasoningLevel(lvl)}
+                          className="flex items-center justify-between text-xs"
+                        >
+                          <span>{label}</span>
+                          {isSelected && <Check className="size-3.5 shrink-0" />}
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )
             )}
 
-            {/* 4. Approval Mode Control (两档权限审批模式) */}
-            {sessionId && (
-              <SessionApprovalControl
-                sessionId={sessionId}
-                mode={approvalMode ?? 'ask'}
-                onSetMode={onSetApprovalMode ?? (() => Promise.resolve(false))}
-                disabled={disabled}
-              />
-            )}
+            {/* 4. Approval Mode Control (全局两档权限审批模式) */}
+            <SessionApprovalControl
+              mode={approvalMode ?? 'ask'}
+              onSetMode={onSetApprovalMode ?? (() => Promise.resolve(false))}
+              disabled={disabled}
+            />
 
             {/* 5. Context Ring & Panel */}
             {contextUsage && (

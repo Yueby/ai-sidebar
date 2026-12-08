@@ -21,6 +21,7 @@ import {
   testConnection,
   fetchProviderModels,
   fetchModelsDevMeta,
+  filterChatModelIds,
   applyModelMeta,
   syncModelsWithModelsDev,
   type ModelMeta,
@@ -76,6 +77,7 @@ interface FetchedCandidate {
   id: string;
   meta?: ModelMeta;
   isExisting: boolean;
+  isChatModel: boolean;
 }
 
 export function ProviderDialog({
@@ -104,6 +106,7 @@ export function ProviderDialog({
   const [candidates, setCandidates] = useState<FetchedCandidate[] | null>(null);
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<Set<string>>(new Set());
   const [candidateSearch, setCandidateSearch] = useState('');
+  const [showAllCandidates, setShowAllCandidates] = useState(false);
 
   // Model config dialog
   const [modelConfigTarget, setModelConfigTarget] = useState<ModelConfig | null>(null);
@@ -124,6 +127,10 @@ export function ProviderDialog({
       setCandidates(null);
       setSelectedCandidateIds(new Set());
       setCandidateSearch('');
+      setShowAllCandidates(false);
+    } else {
+      setModelConfigOpen(false);
+      setModelConfigTarget(null);
     }
   }, [open, provider]);
 
@@ -138,6 +145,7 @@ export function ProviderDialog({
     }));
     setTestResult(null);
     setCandidates(null);
+    setShowAllCandidates(false);
   };
 
   // Test connection
@@ -171,6 +179,7 @@ export function ProviderDialog({
     setCandidates(null);
     setSelectedCandidateIds(new Set());
     setCandidateSearch('');
+    setShowAllCandidates(false);
 
     try {
       const [remoteIds, devMetaMap] = await Promise.all([
@@ -187,17 +196,24 @@ export function ProviderDialog({
         return;
       }
 
+      const { chatIds } = filterChatModelIds(remoteIds);
+      const chatIdSet = new Set(chatIds);
       const existingSet = new Set(draft.models.map((m) => m.id));
       const candidateList: FetchedCandidate[] = remoteIds.map((id) => ({
         id,
         meta: devMetaMap.get(id),
         isExisting: existingSet.has(id),
+        isChatModel: chatIdSet.has(id),
       }));
 
       setCandidates(candidateList);
+      // If filtering hides everything (e.g. an embeddings-only endpoint), fall back to showing all
+      setShowAllCandidates(chatIds.length === 0);
 
-      // Default select all newly discovered models
-      const newIds = new Set(candidateList.filter((c) => !c.isExisting).map((c) => c.id));
+      // Default select only newly discovered chat models
+      const newIds = new Set(
+        candidateList.filter((c) => !c.isExisting && c.isChatModel).map((c) => c.id),
+      );
       setSelectedCandidateIds(newIds);
     } catch (err: unknown) {
       setFetchErrorMsg(getErrorMessage(err) || i18n.t('providerDialog.fetchFailed'));
@@ -252,6 +268,7 @@ export function ProviderDialog({
 
     setDraft((prev) => ({ ...prev, models: Array.from(existingMap.values()) }));
     setCandidates(null);
+    setShowAllCandidates(false);
     setFetchResultMsg(i18n.t('providerDialog.importedSuccess', { count }));
   };
 
@@ -333,11 +350,27 @@ export function ProviderDialog({
     );
   }, [sortedModels, modelSearch]);
 
-  const filteredCandidates = useMemo(() => {
+  const hiddenCandidateCount = useMemo(
+    () => (candidates ? candidates.filter((c) => !c.isChatModel).length : 0),
+    [candidates],
+  );
+
+  const hasChatCandidates = useMemo(
+    () => (candidates ? candidates.some((c) => c.isChatModel) : false),
+    [candidates],
+  );
+
+  const visibleCandidates = useMemo(() => {
     if (!candidates) return [];
+    if (showAllCandidates || !hasChatCandidates) return candidates;
+    return candidates.filter((c) => c.isChatModel);
+  }, [candidates, showAllCandidates, hasChatCandidates]);
+
+  const filteredCandidates = useMemo(() => {
+    if (visibleCandidates.length === 0) return [];
     const q = candidateSearch.trim().toLowerCase();
     // 与已添加列表同一自然序(先排序后过滤,保序;候选显示名 = models.dev meta.name ?? id)
-    const sorted = [...candidates].sort((a, b) =>
+    const sorted = [...visibleCandidates].sort((a, b) =>
       compareByName(a.meta?.name || a.id, b.meta?.name || b.id)
     );
     if (!q) return sorted;
@@ -346,12 +379,15 @@ export function ProviderDialog({
         c.id.toLowerCase().includes(q) ||
         (c.meta?.name && c.meta.name.toLowerCase().includes(q))
     );
-  }, [candidates, candidateSearch]);
+  }, [visibleCandidates, candidateSearch]);
+
+  const baseUrlPlaceholder =
+    API_TYPE_OPTIONS.find((o) => o.value === draft.api)?.defaultBaseUrl ||
+    'https://api.openai.com/v1';
 
   return (
-    <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[calc(100dvh-2rem)] flex flex-col">
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] flex flex-col">
           <DialogHeader>
             <div className="flex items-center gap-1.5">
               <DialogTitle>
@@ -400,7 +436,7 @@ export function ProviderDialog({
                 <Input
                   value={draft.baseUrl}
                   onChange={(e) => setDraft((p) => ({ ...p, baseUrl: e.target.value }))}
-                  placeholder="https://api.openai.com/v1"
+                  placeholder={baseUrlPlaceholder}
                   className="font-mono truncate"
                 />
               </Field>
@@ -413,7 +449,7 @@ export function ProviderDialog({
                     type={showApiKey ? 'text' : 'password'}
                     value={draft.apiKey}
                     onChange={(e) => setDraft((p) => ({ ...p, apiKey: e.target.value }))}
-                    placeholder="sk-..."
+                    placeholder={draft.api === 'google-generative-ai' ? 'AIza...' : 'sk-...'}
                     className="font-mono truncate"
                   />
                   <InputGroupAddon align="inline-end">
@@ -472,28 +508,43 @@ export function ProviderDialog({
 
             {/* Inline Candidate Selection Box (Expanded when candidates is not null) */}
             {candidates ? (
-              <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-1">
+              <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2 text-xs min-w-0">
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
                   <div className="font-medium text-foreground text-xs flex items-center gap-1 min-w-0">
                     <span className="truncate">{i18n.t('providerDialog.pickModels')}</span>
                     <Badge variant="secondary">
-                      {candidates.length}
+                      {visibleCandidates.length}
                     </Badge>
                   </div>
 
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => toggleSelectAllCandidates(filteredCandidates)}
-                    className="font-normal"
-                  >
-                    {i18n.t('providerDialog.selectAll')}
-                  </Button>
+                  <div className="flex items-center gap-1 shrink-0 ml-auto">
+                    {hiddenCandidateCount > 0 && hasChatCandidates && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => setShowAllCandidates((v) => !v)}
+                        className="font-normal text-muted-foreground hover:text-foreground"
+                      >
+                        {showAllCandidates
+                          ? i18n.t('providerDialog.chatModelsOnly')
+                          : i18n.t('providerDialog.showAllCandidates', { count: hiddenCandidateCount })}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => toggleSelectAllCandidates(filteredCandidates)}
+                      className="font-normal"
+                    >
+                      {i18n.t('providerDialog.selectAll')}
+                    </Button>
+                  </div>
                 </div>
 
                 {/* Candidate filter input */}
-                {candidates.length > 3 && (
+                {(visibleCandidates.length > 3 || candidateSearch.length > 0) && (
                   <InputGroup>
                     <InputGroupAddon align="inline-start">
                       <Search />
@@ -508,7 +559,7 @@ export function ProviderDialog({
                 )}
 
                 {/* Candidate list items */}
-                <div className="flex flex-col gap-1 max-h-44 overflow-y-auto pr-0.5">
+                <div className="flex flex-col gap-1 max-h-44 overflow-y-auto pr-0.5 min-w-0">
                   {filteredCandidates.length === 0 ? (
                     <div className="py-4 text-center text-xs text-muted-foreground">
                       {i18n.t('providerDialog.noMatchingModels')}
@@ -524,7 +575,7 @@ export function ProviderDialog({
                         <Label
                           key={c.id}
                           className={cn(
-                            'flex items-start gap-2 rounded border bg-card p-1.5 text-left select-none transition-colors font-normal',
+                            'flex items-start gap-2 rounded border bg-card p-1.5 text-left select-none transition-colors font-normal min-w-0 w-full',
                             isExisting
                               ? 'opacity-50 border-border bg-muted/40 cursor-not-allowed'
                               : 'hover:bg-accent/40'
@@ -534,16 +585,16 @@ export function ProviderDialog({
                             checked={isChecked || isExisting}
                             disabled={isExisting}
                             onCheckedChange={() => !isExisting && toggleCandidateSelection(c.id)}
-                            className="mt-0.5"
+                            className="mt-0.5 shrink-0"
                           />
 
                           <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="truncate font-mono text-xs font-medium text-foreground">
+                            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                              <span className="truncate max-w-full font-mono text-xs font-medium text-foreground">
                                 {c.id}
                               </span>
                               {c.meta?.name && (
-                                <span className="truncate text-xs text-muted-foreground">
+                                <span className="truncate max-w-full text-xs text-muted-foreground">
                                   ({c.meta.name})
                                 </span>
                               )}
@@ -588,7 +639,10 @@ export function ProviderDialog({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={() => setCandidates(null)}
+                    onClick={() => {
+                      setCandidates(null);
+                      setShowAllCandidates(false);
+                    }}
                   >
                     {i18n.t('providerDialog.cancel')}
                   </Button>
@@ -732,7 +786,7 @@ export function ProviderDialog({
                     </p>
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto pr-0.5">
+                  <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto pr-0.5 min-w-0">
                     {filteredModels.map((m) => {
                       const ctx = formatTokens(m.contextWindow);
                       const out = formatTokens(m.maxTokens);
@@ -740,15 +794,15 @@ export function ProviderDialog({
                       return (
                         <div
                           key={m.id}
-                          className="group relative flex items-center justify-between rounded-lg border bg-card p-2 text-left"
+                          className="group relative flex items-center justify-between gap-1 rounded-lg border bg-card p-2 text-left min-w-0"
                         >
-                          <div className="flex flex-1 flex-col min-w-0 pr-2">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="truncate text-xs font-mono font-medium text-foreground">
+                          <div className="flex flex-1 flex-col min-w-0 pr-1">
+                            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                              <span className="truncate max-w-full text-xs font-mono font-medium text-foreground">
                                 {m.id}
                               </span>
                               {m.displayName && (
-                                <span className="truncate text-xs text-muted-foreground">
+                                <span className="truncate max-w-full text-xs text-muted-foreground">
                                   ({m.displayName})
                                 </span>
                               )}
@@ -844,16 +898,15 @@ export function ProviderDialog({
               {i18n.t('providerDialog.save')}
             </Button>
           </DialogFooter>
+
+          {/* Nested Model Config Dialog (inside parent Dialog context for Base UI depth stacking) */}
+          <ModelConfigDialog
+            open={modelConfigOpen}
+            onOpenChange={setModelConfigOpen}
+            model={modelConfigTarget}
+            onSave={handleSaveModelConfig}
+          />
         </DialogContent>
       </Dialog>
-
-      {/* Model Config Dialog */}
-      <ModelConfigDialog
-        open={modelConfigOpen}
-        onOpenChange={setModelConfigOpen}
-        model={modelConfigTarget}
-        onSave={handleSaveModelConfig}
-      />
-    </>
   );
 }

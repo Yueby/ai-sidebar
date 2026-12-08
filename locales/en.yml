@@ -78,6 +78,7 @@ composer:
   expandQueue: Expand steering list
   collapseQueue: Collapse steering list
   reasoningTitle: "Thinking depth: {level}"
+  reasoningFixedTitle: "Fixed thinking depth: {level}"
   addAttachment: Attach image or file
   addAttachmentTooltip: "Attach images or text/code files (paste or drop supported, up to {max} each)"
   addImage: Attach image
@@ -196,10 +197,10 @@ approvalMode:
   ask: Ask for confirmation
   full: Full access
   askTooltip: Sensitive actions (JS execution, skill saving, page modifications) require confirmation
-  fullTooltip: All actions in this chat execute automatically without approval, persists across panel closes
+  fullTooltip: All actions across all chats (including new ones) execute automatically without approval; persists across restarts
   dirtyTooltip: Approval mode failed to persist to disk; click to retry
   dialogTitle: Enable Full Access Mode
-  dialogDesc: "Once enabled, all tool calls in this chat session (including executing JavaScript in web pages, saving/overwriting skills, and modifying or deleting pages) will execute automatically without confirmation prompts. Ensure you trust the web pages and model instructions involved.\n\nThis setting only applies to the current chat session and is persisted with it."
+  dialogDesc: "Once enabled, all tool calls across all chats (including executing JavaScript in web pages, saving/overwriting skills, and modifying or deleting pages) will execute automatically without confirmation prompts. Ensure you trust the web pages and model instructions involved.\n\nThis is a global setting and persists across panel closes and browser restarts."
   dialogConfirm: Enable
   dialogCancel: Cancel
   failedToast: Failed to switch approval mode, please try again
@@ -452,6 +453,8 @@ providerDialog:
   testConnectivity: Test Connectivity
   testing: Testing...
   pickModels: Select Models to Import
+  showAllCandidates: "Show all (+{count})"
+  chatModelsOnly: Chat models only
   selectAll: Select / Invert all
   filterCandidatePlaceholder: Filter fetched models...
   noMatchingModels: No matching models
@@ -497,6 +500,8 @@ modelConfig:
   tools: Tool Calling (Tools)
   vision: Vision Input (Vision)
   reasoning: Thinking / Reasoning
+  canDisableReasoning: Allow disabling thinking
+  canDisableReasoningHint: Turn off for models that always think and cannot disable reasoning
   supportedLevelsHint: "Supported levels (default: Low/Medium/High if none selected):"
   cancel: Cancel
   confirm: OK
@@ -671,9 +676,10 @@ quickPrompts:
     prompt: Based on the current page, suggest practical, actionable next steps or a to-do list.
 
 apiType:
-  openaiCompletions: OpenAI-compatible · Chat Completions
-  openaiResponses: OpenAI-compatible · Responses
+  openaiCompletions: OpenAI Chat Completions
+  openaiResponses: OpenAI Responses
   anthropicMessages: Anthropic Messages
+  googleGenerativeAi: Google Gemini
 
 sessionTitle:
   default: New chat

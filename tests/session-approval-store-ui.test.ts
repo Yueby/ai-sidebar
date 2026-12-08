@@ -15,6 +15,13 @@ import {
   clearPendingDraftSaves,
 } from '../entrypoints/sidepanel/store/sessionSlice';
 import {
+  clearApprovalModeState,
+  isApprovalModeDirty,
+} from '../entrypoints/sidepanel/store/settingsSlice';
+import { DEFAULT_SETTINGS } from '../lib/providers';
+import { sanitizeSettings, settingsItem, createSession } from '../lib/storage';
+import { buildSyncBundle, serializeSyncBundle, parseSyncBlob, decryptSyncBlob } from '../lib/syncPayload';
+import {
   saveSession,
   listSessions,
   replaceAllSessions,
@@ -26,7 +33,6 @@ import {
   setGatePolicyReader,
   clearSessionGateState,
 } from '../lib/gate';
-import { createSession } from '../lib/storage';
 import type { Session, SessionApprovalMode } from '../lib/types';
 import type { GateRequest, GateResponse } from '../lib/gate';
 
@@ -566,4 +572,158 @@ test('模式变更冲销: dismissConfirmGates 仅撤销 confirm，ask_user 卡�
   // Session B ask 未受影响
   assert.ok(useAppStore.getState().gates['session-b']);
   assert.equal(askRes, undefined);
+});
+
+test('全局持久化 approvalMode: 落盘 settings、跨所有现有与新建会话生效、WebDAV 往返保留', async () => {
+  clearApprovalModeState();
+  clearSessionGateState();
+  await replaceAllSessions([]);
+  useAppStore.getState().setSettings({ ...DEFAULT_SETTINGS, approvalMode: 'ask' });
+  await settingsItem.setValue({ ...DEFAULT_SETTINGS, approvalMode: 'ask' });
+
+  const sessA = createSession('global-a');
+  const sessB = createSession('global-b');
+  useAppStore.getState().setSessions([sessA, sessB]);
+  useAppStore.getState().setLoaded(true);
+
+  // sanitizeSettings 校验
+  assert.equal(sanitizeSettings({ ...DEFAULT_SETTINGS, approvalMode: 'full' }).approvalMode, 'full');
+  assert.equal(sanitizeSettings({ ...DEFAULT_SETTINGS, approvalMode: 'invalid' }).approvalMode, 'ask');
+  assert.equal(sanitizeSettings({}).approvalMode, 'ask');
+
+  // 开启全局完全访问
+  const ok = await useAppStore.getState().setApprovalMode('full');
+  assert.equal(ok, true);
+  assert.equal(useAppStore.getState().settings.approvalMode, 'full');
+  assert.equal((await settingsItem.getValue()).approvalMode, 'full');
+
+  // 现有会话 A/B 及新建会话 C（即便 session.approvalMode 为 ask）均自动批准
+  const sessC = createSession('global-new');
+  assert.equal(sessC.approvalMode, 'ask');
+  useAppStore.getState().setSessions([sessA, sessB, sessC]);
+
+  let handlerCalls = 0;
+  setGateHandler(async () => {
+    handlerCalls++;
+    return { kind: 'confirm', approved: false };
+  });
+  const confirmReq: GateRequest = {
+    kind: 'confirm',
+    toolName: 'execute_js',
+    label: '执行 JS',
+    summary: 'run',
+  };
+  const resA = await requestGate(confirmReq, sessA.id);
+  const resB = await requestGate(confirmReq, sessB.id);
+  const resC = await requestGate(confirmReq, sessC.id);
+  assert.equal(resA.kind === 'confirm' && resA.approved, true);
+  assert.equal(resB.kind === 'confirm' && resB.approved, true);
+  assert.equal(resC.kind === 'confirm' && resC.approved, true);
+  assert.equal(handlerCalls, 0, '全局 full 模式下现有与新建会话均免弹窗');
+
+  // WebDAV 快照往返保留全局 approvalMode
+  const bundle = await buildSyncBundle(useAppStore.getState().settings, sessA.id);
+  const parsed = await parseSyncBlob(await serializeSyncBundle(bundle));
+  assert.equal(parsed.kind, 'bundle');
+  if (parsed.kind === 'bundle') {
+    assert.equal(sanitizeSettings(parsed.bundle.settings).approvalMode, 'full');
+  }
+  const encrypted = await serializeSyncBundle(bundle, 'pw');
+  const decrypted = await decryptSyncBlob(encrypted, 'pw');
+  assert.equal(sanitizeSettings(decrypted.settings).approvalMode, 'full');
+
+  // 清理回默认 ask
+  assert.equal(await useAppStore.getState().setApprovalMode('ask'), true);
+});
+
+test('全局 approvalMode 并发守卫: 在途 full 期间降档 ask + 存储失败 dirty 重试 + updateSettings 不回滚 + 全局冲销仅撤 confirm', async () => {
+  clearApprovalModeState();
+  clearSessionGateState();
+  useAppStore.getState().resetGates();
+  useAppStore.getState().setSettings({ ...DEFAULT_SETTINGS, approvalMode: 'ask' });
+  await settingsItem.setValue({ ...DEFAULT_SETTINGS, approvalMode: 'ask' });
+
+  // 1. 拦截 browser.storage.local.set：挂起第一次写入（full），期间降档为 ask
+  const origSet = browser.storage.local.set;
+  const firstStarted = deferred<void>();
+  const firstRelease = deferred<void>();
+  let setCount = 0;
+  browser.storage.local.set = async (items: Record<string, unknown>) => {
+    setCount++;
+    if (setCount === 1) {
+      firstStarted.resolve();
+      await firstRelease.promise;
+    }
+    return origSet(items);
+  };
+
+  try {
+    const fullPromise = useAppStore.getState().setApprovalMode('full');
+    await firstStarted.promise;
+    assert.equal(useAppStore.getState().settings.approvalMode, 'ask', 'full 未落盘前 store 仍为 ask');
+
+    const askPromise = useAppStore.getState().setApprovalMode('ask');
+    firstRelease.resolve();
+
+    const [fullOk, askOk] = await Promise.all([fullPromise, askPromise]);
+    assert.equal(fullOk, false, '被降档撤销的在途 full 返回 false');
+    assert.equal(askOk, true, 'ask 落盘成功');
+    assert.equal(useAppStore.getState().settings.approvalMode, 'ask');
+    assert.equal((await settingsItem.getValue()).approvalMode, 'ask');
+
+    // 2. full 落盘后，updateSettings 仅改主题（携带旧 ask 闭包）不会把进行中的 full 覆盖回 ask
+    assert.equal(await useAppStore.getState().setApprovalMode('full'), true);
+    await useAppStore.getState().updateSettings({ ...useAppStore.getState().settings, appearance: 'dark' });
+    assert.equal(useAppStore.getState().settings.approvalMode, 'full');
+    assert.equal((await settingsItem.getValue()).approvalMode, 'full');
+    assert.equal((await settingsItem.getValue()).appearance, 'dark');
+
+    // 3. 降档 ask 写盘失败 -> 内存立刻切 ask + 标记 dirty -> 恢复后 retry 成功
+    let failNext = true;
+    browser.storage.local.set = async (items: Record<string, unknown>) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error('injected storage write failure');
+      }
+      return origSet(items);
+    };
+
+    let confirmA: GateResponse | undefined;
+    let confirmB: GateResponse | undefined;
+    let askC: GateResponse | undefined;
+    useAppStore.getState().pushGate(
+      { kind: 'confirm', requestId: 'g-c-a', toolName: 'click_element', label: 'c', summary: 'a' },
+      (r) => { confirmA = r; },
+      's-a',
+    );
+    useAppStore.getState().pushGate(
+      { kind: 'confirm', requestId: 'g-c-b', toolName: 'execute_js', label: 'j', summary: 'b' },
+      (r) => { confirmB = r; },
+      's-b',
+    );
+    useAppStore.getState().pushGate(
+      { kind: 'ask', requestId: 'g-a-c', question: 'q' },
+      (r) => { askC = r; },
+      's-c',
+    );
+
+    const failedAsk = await useAppStore.getState().setApprovalMode('ask');
+    assert.equal(failedAsk, false);
+    assert.equal(useAppStore.getState().settings.approvalMode, 'ask', '即便写盘失败，内存立即降为 ask');
+    assert.equal(isApprovalModeDirty(), true, '写盘失败后标记 dirty');
+    assert.equal(useAppStore.getState().gates['s-a'], undefined, '全局降档冲销会话 A confirm');
+    assert.equal(useAppStore.getState().gates['s-b'], undefined, '全局降档冲销会话 B confirm');
+    assert.equal(confirmA?.kind === 'confirm' && confirmA.approved, false);
+    assert.equal(confirmB?.kind === 'confirm' && confirmB.approved, false);
+    assert.ok(useAppStore.getState().gates['s-c'], 'ask_user 卡不受模式切换影响');
+    assert.equal(askC, undefined);
+
+    const retryOk = await useAppStore.getState().setApprovalMode('ask');
+    assert.equal(retryOk, true, 'dirty 重试不被幂等早返回吞掉');
+    assert.equal(isApprovalModeDirty(), false, '重试成功后清除 dirty');
+    assert.equal((await settingsItem.getValue()).approvalMode, 'ask');
+  } finally {
+    browser.storage.local.set = origSet;
+    useAppStore.getState().resetGates();
+  }
 });

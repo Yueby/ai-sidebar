@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { Settings, ProviderConfig, AuxThinkingLevel, ReasoningLevel } from '@/lib/types';
 import { reasoningLabelText } from '@/lib/reasoningLabels';
-import { apiTypeLabel, getModelReasoningLevels, resolveReasoningLevel } from '@/lib/providers';
+import { apiTypeLabel, getSelectableReasoningLevels, resolveReasoningLevel } from '@/lib/providers';
 import { toast } from '@/components/ui/toast';
 import { testConnection } from '@/lib/models';
 import { SearchSettingsView } from './SearchSettingsView';
@@ -90,23 +90,6 @@ const auxThinkingOptions = (): { value: AuxThinkingLevel; label: string }[] => [
   { value: 'medium', label: reasoningLabelText('medium') },
   { value: 'high', label: reasoningLabelText('high') },
 ];
-
-const REASONING_DISPLAY_ORDER: ReasoningLevel[] = [
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-];
-
-const sortReasoningLevels = (levels: ReasoningLevel[]): ReasoningLevel[] =>
-  [...levels].sort(
-    (a, b) =>
-      (REASONING_DISPLAY_ORDER.indexOf(a) + 1 || 99) -
-      (REASONING_DISPLAY_ORDER.indexOf(b) + 1 || 99),
-  );
 
 export function SettingsMainView({
   settings,
@@ -228,21 +211,23 @@ export function SettingsMainView({
     return provider?.models.find((m) => m.id === settings.activeModelId) ?? null;
   }, [settings.providers, settings.activeProviderId, settings.activeModelId]);
 
-  // 对话模型支持的思考档位（与 ChatInput 保持一致：模型未配置 reasoning 时为空列表）
+  // 对话模型可选思考档位（与 ChatInput 保持一致：受 canDisableReasoning 约束，不支持思考时为空列表）
   const chatModelSupportsReasoning = chatModel?.reasoning === true;
-  const chatSupportedLevels = useMemo(() => {
+  const chatSelectableLevels = useMemo(() => {
     if (!chatModel || !chatModelSupportsReasoning) return [];
-    return sortReasoningLevels(getModelReasoningLevels(chatModel));
+    return getSelectableReasoningLevels(chatModel);
   }, [chatModel, chatModelSupportsReasoning]);
 
   // 对话模型思考等级 items
-  const chatReasoningSelectItems = useMemo(() => [
-    { value: 'off', label: i18n.t('settings.assignment.thinkingOff') },
-    ...chatSupportedLevels.map((lvl) => ({
+  const chatReasoningSelectItems = useMemo(() => {
+    if (!chatModel || !chatModelSupportsReasoning) {
+      return [{ value: 'off', label: i18n.t('settings.assignment.thinkingOff') }];
+    }
+    return chatSelectableLevels.map((lvl) => ({
       value: lvl,
-      label: reasoningLabelText(lvl),
-    })),
-  ], [chatSupportedLevels]);
+      label: lvl === 'off' ? i18n.t('settings.assignment.thinkingOff') : reasoningLabelText(lvl),
+    }));
+  }, [chatModel, chatModelSupportsReasoning, chatSelectableLevels]);
 
   // 对话模型思考受控值（与输入框保持一致：不支持思考时回退 off）
   const effectiveChatReasoningLevel = useMemo(() => {
@@ -656,43 +641,58 @@ export function SettingsMainView({
                     </div>
                     <div className="w-22 shrink-0">
                       <TooltipProvider delay={200}>
-                        <Select
-                          items={chatReasoningSelectItems}
-                          value={effectiveChatReasoningLevel}
-                          onValueChange={(val) => {
-                            onUpdateSettings({
-                              ...settings,
-                              reasoningLevel: val as ReasoningLevel,
-                            });
-                          }}
-                          disabled={!chatModel}
-                        >
+                        {chatModel && chatModelSupportsReasoning && chatSelectableLevels.length <= 1 ? (
                           <Tooltip>
                             <TooltipTrigger
                               render={
-                                <SelectTrigger
-                                  className="w-full"
-                                  aria-label={chatModel && chatModelSupportsReasoning ? i18n.t('settings.assignment.chatReasoningTitle') : i18n.t('settings.assignment.unsupportedReasoning')}
+                                <div
+                                  className="h-8 w-full flex items-center justify-center rounded-md border border-border/60 bg-muted/40 px-2 text-xs text-muted-foreground select-none"
+                                  aria-label={i18n.t('composer.reasoningFixedTitle', { level: reasoningLabelText(effectiveChatReasoningLevel) })}
                                 />
                               }
                             >
-                              <SelectValue placeholder={i18n.t('settings.assignment.thinkingOff')} />
+                              <span className="truncate">{reasoningLabelText(effectiveChatReasoningLevel)}</span>
                             </TooltipTrigger>
                             <TooltipContent side="top">
-                              {chatModel && chatModelSupportsReasoning ? i18n.t('settings.assignment.chatReasoningTitle') : i18n.t('settings.assignment.unsupportedReasoning')}
+                              {i18n.t('composer.reasoningFixedTitle', { level: reasoningLabelText(effectiveChatReasoningLevel) })}
                             </TooltipContent>
                           </Tooltip>
-                          <SelectContent align="end" className="w-28">
-                            <SelectItem value="off">
-                              {i18n.t('settings.assignment.thinkingOff')}
-                            </SelectItem>
-                            {chatSupportedLevels.map((lvl) => (
-                              <SelectItem key={lvl} value={lvl}>
-                                {reasoningLabelText(lvl)}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                        ) : (
+                          <Select
+                            items={chatReasoningSelectItems}
+                            value={effectiveChatReasoningLevel}
+                            onValueChange={(val) => {
+                              onUpdateSettings({
+                                ...settings,
+                                reasoningLevel: val as ReasoningLevel,
+                              });
+                            }}
+                            disabled={!chatModel}
+                          >
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <SelectTrigger
+                                    className="w-full"
+                                    aria-label={chatModel && chatModelSupportsReasoning ? i18n.t('settings.assignment.chatReasoningTitle') : i18n.t('settings.assignment.unsupportedReasoning')}
+                                  />
+                                }
+                              >
+                                <SelectValue placeholder={i18n.t('settings.assignment.thinkingOff')} />
+                              </TooltipTrigger>
+                              <TooltipContent side="top">
+                                {chatModel && chatModelSupportsReasoning ? i18n.t('settings.assignment.chatReasoningTitle') : i18n.t('settings.assignment.unsupportedReasoning')}
+                              </TooltipContent>
+                            </Tooltip>
+                            <SelectContent align="end" className="w-28">
+                              {chatReasoningSelectItems.map((item) => (
+                                <SelectItem key={item.value} value={item.value}>
+                                  {item.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
                       </TooltipProvider>
                     </div>
                   </div>

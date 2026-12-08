@@ -78,6 +78,7 @@ composer:
   expandQueue: 展开引导列表
   collapseQueue: 收起引导列表
   reasoningTitle: 思考深度：{level}
+  reasoningFixedTitle: 该模型固定使用「{level}」思考深度
   addAttachment: 添加图片或文件
   addAttachmentTooltip: "添加图片或文本/代码文件（支持粘贴或拖拽，图片与文件各最多 {max} 个）"
   addImage: 添加图片
@@ -196,10 +197,10 @@ approvalMode:
   ask: 请求确认
   full: 完全访问
   askTooltip: 敏感操作（执行 JS、保存技能、修改页面等）需逐次确认
-  fullTooltip: 本聊天中的所有操作均免审批自动执行，刷新或关闭面板依然生效
+  fullTooltip: 所有聊天（含新建对话）中的操作均免审批自动执行，关闭面板或重启浏览器依然生效
   dirtyTooltip: 审批模式未能持久化到磁盘，请点击重试
   dialogTitle: 开启完全访问模式
-  dialogDesc: "开启后，当前聊天中的所有工具调用（包括在网页中执行 JavaScript、保存/覆盖技能、修改或删除页面等）将不再弹出确认提示，自动批准执行。请确保你信任当前对话所涉及的网页与模型指令。\n\n此设置仅对当前聊天生效并随会话持久化保存。"
+  dialogDesc: "开启后，所有聊天（含新建对话）中的工具调用（包括在网页中执行 JavaScript、保存/覆盖技能、修改或删除页面等）将不再弹出确认提示，自动批准执行。请确保你信任所涉及的网页与模型指令。\n\n此设置为全局持久化配置，刷新、关闭面板或重启浏览器后依然生效。"
   dialogConfirm: 确认开启
   dialogCancel: 取消
   failedToast: 切换审批模式失败，请重试
@@ -452,6 +453,8 @@ providerDialog:
   testConnectivity: 测试连通性
   testing: 测试中...
   pickModels: 挑选导入模型
+  showAllCandidates: "显示全部 (+{count})"
+  chatModelsOnly: 仅看对话模型
   selectAll: 全选 / 反选
   filterCandidatePlaceholder: 过滤拉取的模型...
   noMatchingModels: 未匹配到模型
@@ -497,6 +500,8 @@ modelConfig:
   tools: 工具调用 (Tools)
   vision: 图像识别 (Vision)
   reasoning: 思考 / 推理 (Reasoning)
+  canDisableReasoning: 允许关闭思考
+  canDisableReasoningHint: 关闭后将隐藏“关闭”档位，适用于强制思考的模型
   supportedLevelsHint: "支持档位 (全不选默认为 低/中/高):"
   cancel: 取消
   confirm: 确定
@@ -671,9 +676,10 @@ quickPrompts:
     prompt: 根据当前网页的内容，提取出可以落地的实用行动建议或待办清单。
 
 apiType:
-  openaiCompletions: OpenAI 兼容 · Chat Completions
-  openaiResponses: OpenAI 兼容 · Responses
+  openaiCompletions: OpenAI Chat Completions
+  openaiResponses: OpenAI Responses
   anthropicMessages: Anthropic Messages
+  googleGenerativeAi: Google Gemini
 
 sessionTitle:
   default: 新会话

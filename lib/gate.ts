@@ -104,16 +104,21 @@ function settlePendingGates(sessionId?: string): void {
   }
 }
 
-/** Call synchronously on either mode change. Ask-user requests and other sessions are untouched. */
-export function notifySessionApprovalModeChanged(sessionId: string): void {
+/** Call synchronously on either mode change. Undefined sessionId applies globally; ask_user requests are untouched. */
+export function notifySessionApprovalModeChanged(sessionId?: string): void {
   // Settle cards first (flagged as revoked): invalidate() aborts the signal, whose listener would settle them as plain denials.
   for (const entry of pending.values()) {
-    if (entry.sessionId === sessionId && entry.req.kind === 'confirm') {
+    if ((sessionId === undefined || entry.sessionId === sessionId) && entry.req.kind === 'confirm') {
       entry.settle({ kind: 'confirm', approved: false, revoked: true });
     }
   }
-  invalidate(sessionId);
-  grantedScopes.delete(sessionId);
+  if (sessionId === undefined) {
+    for (const id of [...revisions.keys()]) invalidate(id);
+    grantedScopes.clear();
+  } else {
+    invalidate(sessionId);
+    grantedScopes.delete(sessionId);
+  }
 }
 
 /** Delete/restore/unmount: runtime grants and tickets are never persisted or inherited by a restored ID. */

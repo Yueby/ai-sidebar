@@ -10,11 +10,12 @@ import {
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
+import { googleGenerativeAIApi } from '@earendil-works/pi-ai/api/google-generative-ai.lazy';
 import type { AssistantMessage, Api } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { ChatMessage, ModelConfig, ProviderConfig, ReasoningLevel, PickedElement, PageRefs, SessionCompaction, Skill, UserMessage, UserRule, WebSearchConfig } from './types';
 import { effectiveMessages } from './contextTokens';
-import { normalizeBaseUrl } from './providers';
+import { normalizeBaseUrl, resolveGeminiRequestBaseUrl } from './providers';
 import type { RefTab } from './pageContext';
 import { localDate, utcOffsetLabel, weekdayName } from './tools/time';
 import { getTools } from './tools/registry';
@@ -68,6 +69,7 @@ const API_IMPLEMENTATIONS = {
   'openai-completions': openAICompletionsApi(),
   'openai-responses': openAIResponsesApi(),
   'anthropic-messages': anthropicMessagesApi(),
+  'google-generative-ai': googleGenerativeAIApi(),
 };
 
 /** 把本地 ModelConfig 映射成 pi-ai 的 Model(缺失参数用保守默认值) */
@@ -77,8 +79,11 @@ export function toPiModel(p: ProviderConfig, m: ModelConfig): Model<KnownApi> {
     name: m.displayName?.trim() || m.id,
     api: p.api,
     provider: p.id,
-    baseUrl: normalizeBaseUrl(p.api, p.baseUrl),
+    baseUrl: p.api === 'google-generative-ai'
+      ? resolveGeminiRequestBaseUrl(p.baseUrl)
+      : normalizeBaseUrl(p.api, p.baseUrl),
     reasoning: m.reasoning ?? false,
+    ...(m.reasoning && m.canDisableReasoning === false ? { thinkingLevelMap: { off: null } } : {}),
     input: m.vision ? ['text', 'image'] : ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: m.contextWindow ?? 128000,
@@ -95,7 +100,9 @@ export function buildProvider(p: ProviderConfig) {
   return createProvider({
     id: p.id,
     name: p.name || p.id,
-    baseUrl: normalizeBaseUrl(p.api, p.baseUrl),
+    baseUrl: p.api === 'google-generative-ai'
+      ? resolveGeminiRequestBaseUrl(p.baseUrl)
+      : normalizeBaseUrl(p.api, p.baseUrl),
     auth: {
       apiKey: {
         name: `${p.name || 'Provider'} API Key`,

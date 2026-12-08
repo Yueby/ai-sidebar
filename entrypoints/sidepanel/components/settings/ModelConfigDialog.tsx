@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Field, FieldGroup, FieldLabel, FieldDescription } from '@/components/ui/field';
+import { Field, FieldContent, FieldGroup, FieldLabel, FieldDescription } from '@/components/ui/field';
 
 interface ModelConfigDialogProps {
   open: boolean;
@@ -44,6 +44,7 @@ export function ModelConfigDialog({
   const [tools, setTools] = useState(false);
   const [vision, setVision] = useState(false);
   const [reasoning, setReasoning] = useState(false);
+  const [canDisableReasoning, setCanDisableReasoning] = useState(true);
   const [reasoningLevels, setReasoningLevels] = useState<ReasoningLevel[]>([]);
 
   useEffect(() => {
@@ -56,6 +57,7 @@ export function ModelConfigDialog({
         setTools(model.tools ?? false);
         setVision(model.vision ?? false);
         setReasoning(model.reasoning ?? false);
+        setCanDisableReasoning(model.canDisableReasoning !== false);
         setReasoningLevels(model.reasoningLevels ?? []);
       } else {
         setId('');
@@ -65,6 +67,7 @@ export function ModelConfigDialog({
         setTools(false);
         setVision(false);
         setReasoning(false);
+        setCanDisableReasoning(true);
         setReasoningLevels([]);
       }
     }
@@ -91,6 +94,7 @@ export function ModelConfigDialog({
       tools,
       vision,
       reasoning,
+      canDisableReasoning: reasoning && !canDisableReasoning ? false : undefined,
       reasoningLevels: reasoning && reasoningLevels.length > 0 ? reasoningLevels : undefined,
       prefilled: model?.prefilled,
     };
@@ -101,7 +105,7 @@ export function ModelConfigDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] flex flex-col">
         <DialogHeader>
           <DialogTitle>
             {isEditing ? i18n.t('modelConfig.editTitle') : i18n.t('modelConfig.addTitle')}
@@ -111,7 +115,7 @@ export function ModelConfigDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <FieldGroup className="space-y-3 py-1 max-h-[60vh] overflow-y-auto pr-0.5">
+        <FieldGroup className="flex-1 min-h-0 overflow-y-auto gap-3 py-1 pr-0.5 *:shrink-0">
           {/* Model ID */}
           <Field>
             <FieldLabel className="text-xs">{i18n.t('modelConfig.modelIdLabel')}</FieldLabel>
@@ -179,26 +183,45 @@ export function ModelConfigDialog({
 
               {/* Reasoning Levels Multi-select */}
               {reasoning && (
-                <div className="pt-2 border-t space-y-1.5 animate-in fade-in duration-150">
-                  <FieldDescription className="text-[11px] text-muted-foreground">
-                    {i18n.t('modelConfig.supportedLevelsHint')}
-                  </FieldDescription>
-                  <div className="grid grid-cols-2 gap-2 pt-0.5">
-                    {CANDIDATE_REASONING_LEVELS.map((opt) => {
-                      const isChecked = reasoningLevels.includes(opt.value);
-                      return (
-                        <Field key={opt.value} orientation="horizontal" className="gap-1.5">
-                          <Checkbox
-                            id={`reasoning-${opt.value}`}
-                            checked={isChecked}
-                            onCheckedChange={() => handleToggleLevel(opt.value)}
-                          />
-                          <FieldLabel htmlFor={`reasoning-${opt.value}`} className="text-[11px] font-normal text-foreground select-none">
-                            {opt.label}
-                          </FieldLabel>
-                        </Field>
-                      );
-                    })}
+                <div className="pt-2 border-t space-y-2.5 animate-in fade-in duration-150">
+                  <Field orientation="horizontal" className="items-center justify-between gap-2">
+                    <FieldContent className="gap-0.5 min-w-0">
+                      <FieldLabel htmlFor="can-disable-reasoning" className="text-xs font-normal text-foreground">
+                        {i18n.t('modelConfig.canDisableReasoning')}
+                      </FieldLabel>
+                      <FieldDescription className="text-[11px] leading-snug text-muted-foreground">
+                        {i18n.t('modelConfig.canDisableReasoningHint')}
+                      </FieldDescription>
+                    </FieldContent>
+                    <Switch
+                      id="can-disable-reasoning"
+                      checked={canDisableReasoning}
+                      onCheckedChange={setCanDisableReasoning}
+                      size="sm"
+                    />
+                  </Field>
+
+                  <div className="space-y-1.5">
+                    <FieldDescription className="text-[11px] text-muted-foreground">
+                      {i18n.t('modelConfig.supportedLevelsHint')}
+                    </FieldDescription>
+                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                      {CANDIDATE_REASONING_LEVELS.map((opt) => {
+                        const isChecked = reasoningLevels.includes(opt.value);
+                        return (
+                          <Field key={opt.value} orientation="horizontal" className="gap-1.5">
+                            <Checkbox
+                              id={`reasoning-${opt.value}`}
+                              checked={isChecked}
+                              onCheckedChange={() => handleToggleLevel(opt.value)}
+                            />
+                            <FieldLabel htmlFor={`reasoning-${opt.value}`} className="text-[11px] font-normal text-foreground select-none">
+                              {opt.label}
+                            </FieldLabel>
+                          </Field>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               )}

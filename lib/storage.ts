@@ -140,6 +140,7 @@ export function sanitizeSettings(value: unknown): Settings {
     activeProviderId: typeof v.activeProviderId === 'string' ? v.activeProviderId : null,
     activeModelId: typeof v.activeModelId === 'string' ? v.activeModelId : null,
     appearance: sanitizeAppearance(v.appearance),
+    approvalMode: v.approvalMode === 'full' ? 'full' : 'ask',
     titleModel: sanitizeAuxModelRef(v.titleModel),
     quickPromptModel: sanitizeAuxModelRef(v.quickPromptModel),
     language: typeof v.language === 'string' && v.language ? v.language : null,
