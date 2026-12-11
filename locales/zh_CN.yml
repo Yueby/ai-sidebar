@@ -79,7 +79,7 @@ composer:
   reasoningTitle: 思考深度：{level}
   reasoningFixedTitle: 该模型固定使用「{level}」思考深度
   addAttachment: 添加图片或文件
-  addAttachmentTooltip: "添加图片或文本/代码文件（支持粘贴或拖拽，图片与文件各最多 {max} 个）"
+  addAttachmentHint: "支持粘贴/拖拽 · 各最多 {max} 个"
   removeImage: 移除图片
   attachmentDropHint: 松开以添加图片或文件
   imageDropHint: 松开以添加图片

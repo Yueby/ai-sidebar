@@ -9,7 +9,6 @@ import {
   Plus,
   X,
   Bot,
-  Brain,
   ChevronDown,
   ChevronUp,
   Check,
@@ -59,6 +58,9 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -107,8 +109,7 @@ interface ChatInputProps {
   approvalMode?: SessionApprovalMode;
   onSetApprovalMode?: (mode: SessionApprovalMode) => Promise<boolean>;
   sessionId?: string | null;
-  onSelectModel: (providerId: string, modelId: string) => void;
-  onChangeReasoningLevel: (level: ReasoningLevel) => void;
+  onSelectModel: (providerId: string, modelId: string, level?: ReasoningLevel) => void;
   /** 被引用的标签页 */
   refTabs: RefTab[];
   /** 用户框选的页面元素 */
@@ -228,7 +229,6 @@ export function ChatInput({
   onSetApprovalMode,
   sessionId,
   onSelectModel,
-  onChangeReasoningLevel,
   refTabs,
   pickedElements,
   onAddCurrentTab,
@@ -747,18 +747,38 @@ export function ChatInput({
   const providersWithModels = settings.providers.filter((p) => p.models.length > 0);
 
   // Resolve dynamic selectable reasoning levels for this model (respects canDisableReasoning)
-  const selectableLevels: ReasoningLevel[] = activeModel ? getSelectableReasoningLevels(activeModel) : [];
   const effectiveReasoningLevel = activeModel
     ? resolveReasoningLevel(activeModel, settings.reasoningLevel)
     : 'off';
   const currentReasoningShort =
     REASONING_LABEL_MAP(effectiveReasoningLevel).short;
-  const currentReasoningFull =
-    REASONING_LABEL_MAP(effectiveReasoningLevel).full;
 
   // Dropdown menu content for the unified [+] add menu
   const renderAddTabMenuContent = (align: 'start' | 'end' = 'start') => (
     <DropdownMenuContent align={align} className="w-64 max-h-72 overflow-y-auto">
+      {/* 0. Attach local image / text file */}
+      {canAttach && (
+        <DropdownMenuItem
+          disabled={disabled}
+          onClick={() => {
+            if (images.length >= MAX_DRAFT_IMAGES && files.length >= MAX_DRAFT_FILES) {
+              toast.warning(i18n.t('composer.fileLimitToast', { max: MAX_DRAFT_FILES }));
+              return;
+            }
+            attachmentInputRef.current?.click();
+          }}
+          className="flex items-center gap-2 text-xs py-1.5"
+        >
+          <Paperclip className="size-3.5 shrink-0 text-foreground" />
+          <div className="flex flex-col min-w-0">
+            <span className="font-medium text-foreground">{i18n.t('composer.addAttachment')}</span>
+            <span className="truncate text-[10px] text-muted-foreground">
+              {i18n.t('composer.addAttachmentHint', { max: MAX_DRAFT_IMAGES })}
+            </span>
+          </div>
+        </DropdownMenuItem>
+      )}
+
       {/* 1. Pick Element Shortcut */}
       <DropdownMenuItem
         onClick={() => onStartPickElement()}
@@ -1201,37 +1221,7 @@ export function ChatInput({
               {renderAddTabMenuContent('start')}
             </DropdownMenu>
 
-            {/* 1b. Attach local image or text/code file picker button */}
-            {canAttach && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      disabled={disabled}
-                      onClick={() => {
-                        if (images.length >= MAX_DRAFT_IMAGES && files.length >= MAX_DRAFT_FILES) {
-                          toast.warning(i18n.t('composer.fileLimitToast', { max: MAX_DRAFT_FILES }));
-                          return;
-                        }
-                        attachmentInputRef.current?.click();
-                      }}
-                      className="size-6 text-muted-foreground hover:text-foreground shrink-0"
-                      aria-label={i18n.t('composer.addAttachment')}
-                    />
-                  }
-                >
-                  <Paperclip className="size-3.5 shrink-0" />
-                </TooltipTrigger>
-                <TooltipContent side="top">
-                  {i18n.t('composer.addAttachmentTooltip', { max: MAX_DRAFT_IMAGES })}
-                </TooltipContent>
-              </Tooltip>
-            )}
-
-            {/* 2. Model Switcher Dropdown */}
+            {/* 2. Model + reasoning level: one trigger, one panel */}
             {activeProvider && activeModel ? (
               <DropdownMenu>
                 <DropdownMenuTrigger
@@ -1240,12 +1230,23 @@ export function ChatInput({
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-6 px-1.5 text-[11px] gap-1 text-muted-foreground hover:text-foreground max-w-[120px] justify-start font-normal shrink-0"
+                      className="h-6 px-1.5 text-[11px] gap-1 text-muted-foreground hover:text-foreground max-w-[190px] justify-start font-normal shrink min-w-0"
+                      aria-label={
+                        supportsReasoning
+                          ? `${modelDisplayName} · ${i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}`
+                          : modelDisplayName
+                      }
                     />
                   }
                 >
                   <Bot className="size-3.5 shrink-0" />
                   <span className="truncate">{modelDisplayName}</span>
+                  {supportsReasoning && (
+                    <>
+                      <span className="shrink-0 opacity-40">·</span>
+                      <span className="shrink-0">{currentReasoningShort}</span>
+                    </>
+                  )}
                   <ChevronDown className="size-3 shrink-0 opacity-50" />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-64 max-h-80 overflow-y-auto">
@@ -1264,22 +1265,71 @@ export function ChatInput({
                           {p.models.map((m) => {
                             const isSelected =
                               p.id === settings.activeProviderId && m.id === settings.activeModelId;
+                            const modelLabel = (
+                              <div className="flex flex-col min-w-0 flex-1">
+                                <span className="truncate">{m.displayName || m.id}</span>
+                                {m.displayName && (
+                                  <span className="truncate text-[10px] text-muted-foreground font-mono">
+                                    {m.id}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                            const levels = m.reasoning ? getSelectableReasoningLevels(m) : [];
+                            if (levels.length <= 1) {
+                              return (
+                                <DropdownMenuItem
+                                  key={m.id}
+                                  onClick={() => onSelectModel(p.id, m.id)}
+                                  className="flex items-center justify-between text-xs"
+                                >
+                                  {modelLabel}
+                                  <span className="w-8 shrink-0" />
+                                  <span className="size-3.5 shrink-0">
+                                    {isSelected && <Check className="size-3.5" />}
+                                  </span>
+                                  <span className="size-4 shrink-0" />
+                                </DropdownMenuItem>
+                              );
+                            }
+                            const modelLevel = resolveReasoningLevel(m, settings.reasoningLevel);
                             return (
-                              <DropdownMenuItem
-                                key={m.id}
-                                onClick={() => onSelectModel(p.id, m.id)}
-                                className="flex items-center justify-between text-xs"
-                              >
-                                <div className="flex flex-col min-w-0 pr-2">
-                                  <span className="truncate">{m.displayName || m.id}</span>
-                                  {m.displayName && (
-                                    <span className="truncate text-[10px] text-muted-foreground font-mono">
-                                      {m.id}
-                                    </span>
-                                  )}
-                                </div>
-                                {isSelected && <Check className="size-3.5 shrink-0" />}
-                              </DropdownMenuItem>
+                              <DropdownMenuSub key={m.id}>
+                                <DropdownMenuSubTrigger className="gap-2 text-xs [&>svg:last-child]:ml-0 [&>svg:last-child]:size-4">
+                                  {modelLabel}
+                                  <span className="w-8 shrink-0 text-right text-[10px] text-muted-foreground">
+                                    {modelLevel === 'off'
+                                      ? i18n.t('composer.thinkingOff')
+                                      : REASONING_LABEL_MAP(modelLevel).short}
+                                  </span>
+                                  <span className="size-3.5 shrink-0">
+                                    {isSelected && <Check className="size-3.5" />}
+                                  </span>
+                                </DropdownMenuSubTrigger>
+                                <DropdownMenuSubContent className="w-32">
+                                  <DropdownMenuGroup>
+                                    <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">
+                                      {i18n.t('composer.thinkingDepth')}
+                                    </DropdownMenuLabel>
+                                    {levels.map((lvl) => (
+                                      <DropdownMenuItem
+                                        key={lvl}
+                                        onClick={() => onSelectModel(p.id, m.id, lvl)}
+                                        className="flex items-center justify-between text-xs"
+                                      >
+                                        <span>
+                                          {lvl === 'off'
+                                            ? i18n.t('composer.thinkingOff')
+                                            : REASONING_LABEL_MAP(lvl).full}
+                                        </span>
+                                        {isSelected && modelLevel === lvl && (
+                                          <Check className="size-3.5 shrink-0" />
+                                        )}
+                                      </DropdownMenuItem>
+                                    ))}
+                                  </DropdownMenuGroup>
+                                </DropdownMenuSubContent>
+                              </DropdownMenuSub>
                             );
                           })}
                         </DropdownMenuGroup>
@@ -1309,81 +1359,7 @@ export function ChatInput({
               </Button>
             )}
 
-            {/* 3. Reasoning Level Control (Only if model supports reasoning) */}
-            {supportsReasoning && (
-              selectableLevels.length <= 1 ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <span
-                        className="h-6 px-1.5 inline-flex items-center gap-1 text-[11px] text-muted-foreground select-none shrink-0"
-                        aria-label={i18n.t('composer.reasoningFixedTitle', { level: currentReasoningFull })}
-                      />
-                    }
-                  >
-                    <Brain className="size-3.5 shrink-0" />
-                    <span>{currentReasoningShort}</span>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">
-                    {i18n.t('composer.reasoningFixedTitle', { level: currentReasoningFull })}
-                  </TooltipContent>
-                </Tooltip>
-              ) : (
-                <DropdownMenu>
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <DropdownMenuTrigger
-                          render={
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className="h-6 px-1.5 text-[11px] gap-1 text-muted-foreground hover:text-foreground shrink-0 font-normal"
-                              aria-label={i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}
-                            />
-                          }
-                        />
-                      }
-                    >
-                      <Brain className="size-3.5 shrink-0" />
-                      <span>{currentReasoningShort}</span>
-                      <ChevronDown className="size-3 shrink-0 opacity-50" />
-                    </TooltipTrigger>
-                    <TooltipContent side="top">
-                      {i18n.t('composer.reasoningTitle', { level: currentReasoningShort })}
-                    </TooltipContent>
-                  </Tooltip>
-                  <DropdownMenuContent align="start" className="w-36">
-                    <DropdownMenuGroup>
-                      <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">
-                        {i18n.t('composer.thinkingDepth')}
-                      </DropdownMenuLabel>
-                    </DropdownMenuGroup>
-
-                    {selectableLevels.map((lvl) => {
-                      const isSelected = effectiveReasoningLevel === lvl;
-                      const label =
-                        lvl === 'off'
-                          ? i18n.t('composer.thinkingOff')
-                          : REASONING_LABEL_MAP(lvl).full;
-                      return (
-                        <DropdownMenuItem
-                          key={lvl}
-                          onClick={() => onChangeReasoningLevel(lvl)}
-                          className="flex items-center justify-between text-xs"
-                        >
-                          <span>{label}</span>
-                          {isSelected && <Check className="size-3.5 shrink-0" />}
-                        </DropdownMenuItem>
-                      );
-                    })}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )
-            )}
-
-            {/* 4. Approval Mode Control (全局两档权限审批模式) */}
+            {/* 3. Approval Mode Control (全局两档权限审批模式) */}
             <SessionApprovalControl
               mode={approvalMode ?? 'ask'}
               onSetMode={onSetApprovalMode ?? (() => Promise.resolve(false))}

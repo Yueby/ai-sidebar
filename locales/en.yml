@@ -79,7 +79,7 @@ composer:
   reasoningTitle: "Thinking depth: {level}"
   reasoningFixedTitle: "Fixed thinking depth: {level}"
   addAttachment: Attach image or file
-  addAttachmentTooltip: "Attach images or text/code files (paste or drop supported, up to {max} each)"
+  addAttachmentHint: "Paste or drop · up to {max} each"
   removeImage: Remove image
   attachmentDropHint: Drop images or files to attach
   imageDropHint: Drop images to attach

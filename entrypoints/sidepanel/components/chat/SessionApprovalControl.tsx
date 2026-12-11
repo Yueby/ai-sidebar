@@ -4,7 +4,6 @@ import { Shield, ShieldAlert, ChevronDown } from 'lucide-react';
 import type { SessionApprovalMode } from '@/lib/types';
 import { isApprovalModeDirty, subscribeApprovalModeDirty } from '@/entrypoints/sidepanel/store/settingsSlice';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
 import {
   DropdownMenu,
@@ -142,26 +141,15 @@ export function SessionApprovalControl({
                     variant="ghost"
                     size="sm"
                     disabled={disabled}
+                    className={`h-6 px-1.5 gap-0.5 shrink-0 ${mode === 'full' ? 'text-destructive hover:text-destructive' : 'text-muted-foreground hover:text-foreground'}`}
                     aria-label={mode === 'full' ? i18n.t('approvalMode.full') : i18n.t('approvalMode.ask')}
                   />
                 }
               />
             }
           >
-            {mode === 'full' ? (
-              <>
-                <ShieldAlert />
-                <Badge variant="secondary">
-                  {i18n.t('approvalMode.full')}
-                </Badge>
-              </>
-            ) : (
-              <>
-                <Shield />
-                <span>{i18n.t('approvalMode.ask')}</span>
-              </>
-            )}
-            <ChevronDown />
+            {mode === 'full' ? <ShieldAlert className="size-3.5" /> : <Shield className="size-3.5" />}
+            <ChevronDown className="size-2.5 opacity-50" />
           </TooltipTrigger>
           <TooltipContent side="top">
             {isDirty

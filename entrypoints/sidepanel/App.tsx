@@ -134,20 +134,14 @@ export default function App() {
 
   // Quick switch active model
   const handleSelectModel = useCallback(
-    async (providerId: string, modelId: string) => {
+    async (providerId: string, modelId: string, level?: ReasoningLevel) => {
+      const current = useAppStore.getState().settings;
       await updateSettings({
-        ...useAppStore.getState().settings,
+        ...current,
         activeProviderId: providerId,
         activeModelId: modelId,
+        ...(level ? { reasoningLevel: level } : {}),
       });
-    },
-    [updateSettings]
-  );
-
-  // Switch reasoning level
-  const handleChangeReasoningLevel = useCallback(
-    async (level: ReasoningLevel) => {
-      await updateSettings({ ...useAppStore.getState().settings, reasoningLevel: level });
     },
     [updateSettings]
   );
@@ -929,7 +923,6 @@ export default function App() {
             onSetApprovalMode={(mode) => useAppStore.getState().setApprovalMode(mode)}
             sessionId={currentSession?.id ?? null}
             onSelectModel={handleSelectModel}
-            onChangeReasoningLevel={handleChangeReasoningLevel}
             refTabs={pageContextOn ? draft.refTabs : []}
             pickedElements={pageContextOn ? draft.pickedElements : []}
             onAddCurrentTab={pageRefs.handleAddCurrentTab}

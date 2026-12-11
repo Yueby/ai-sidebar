@@ -492,7 +492,11 @@ test('M4: 同 React root 真实点击菜单/选择 full/确认 -> 写盘挂起�
     assert.equal(useAppStore.getState().settings.approvalMode, 'ask');
     assert.equal((await settingsItem.getValue()).approvalMode, 'ask', '迟到 full 不得残留在盘面');
     await new Promise((r) => setTimeout(r, 10));
-    assert.ok(container.textContent?.includes(i18n.t('approvalMode.ask')), '组件仍保持 ask 模式');
+    assert.equal(
+      container.querySelector('button')?.getAttribute('aria-label'),
+      i18n.t('approvalMode.ask'),
+      '组件仍保持 ask 模式(触发器仅图标,以 aria-label 表达当前档位)',
+    );
   } finally {
     browser.storage.local.set = origSet;
     await act(async () => root.unmount());
