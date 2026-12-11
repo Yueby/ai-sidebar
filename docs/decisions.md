@@ -110,3 +110,5 @@
   - `setSettings`(storage watch 回显)在审批写入在途时保留 store 里的模式,防止被排队中的旧 full 覆盖(v0.3.3)。
   - 备份/WebDAV 恢复**不恢复**备份里的 `approvalMode`,保留当前值——完全访问必须经 UI 升档确认才生效(回答了决策 54 末尾"恢复是否降级 full"的待定项)。
   - 已删除:`Session.approvalMode`、`sessionSlice.setSessionApprovalMode` 与 dirty/票据状态、`sessionStore.writeSessionApprovalMode`/`setSessionModeProvider`、JSONL `session_info.approvalMode` 读写及对应 ~1000 行测试;会话存储自身的删除/恢复竞态改由 `session-store` 测试覆盖。老记录里残留字段读取时忽略。
+
+56. **记忆改用专用存储与工具**：`local:memories` 最多 50 条，每条最多 300 字符。`save_memory` 添加或删除记忆，免审批卡。系统提示词每轮注入最新记忆，整个区块限 1500 字符，超额按整条舍弃旧记忆，空列表省略区块。内置 `memory` 技能改用专用工具，取代 `memory-notes` 技能流程。WebDAV 备份可携带记忆，恢复缺少该字段的旧备份时保留本地记忆。

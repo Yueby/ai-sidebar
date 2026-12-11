@@ -18,6 +18,7 @@ import { isWebSearchConfigured } from '../webSearch';
 import { createExecuteJsToolDefinition } from './execute-js';
 import { createReadSkillToolDefinition } from './read-skill';
 import { createSaveSkillToolDefinition } from './save-skill';
+import { createSaveMemoryToolDefinition } from './save-memory';
 import { modelFacingSkills } from '../skillFormat';
 import { createReadTimeToolDefinition } from './read-time';
 import { createAskUserToolDefinition } from './ask-user';
@@ -116,7 +117,7 @@ export function createGatedTools(options: GetToolsOptions): AgentTool[] {
   ];
 }
 
-/** 常驻工具组:read_time 免弹卡;ask_user 经 gate ask 路径;compact_context 模型申请压缩;
+/** 常驻工具组:read_time/save_memory 免弹卡;ask_user 经 gate ask 路径;compact_context 模型申请压缩;
  *  read_skill 仅在存在面向模型的技能时注册(条件注册省 token,与 search_web 同思路) */
 export function createUtilityTools(
   onCompactContext?: () => void,
@@ -126,6 +127,7 @@ export function createUtilityTools(
   const readable = modelFacingSkills(skills ?? []);
   return [
     createReadTimeToolDefinition(),
+    createSaveMemoryToolDefinition(sessionId),
     createAskUserToolDefinition(sessionId),
     createCompactContextToolDefinition(onCompactContext ?? (() => {})),
     // 注册与否看"有没有面向模型的技能",但传**完整**列表:禁用/仅手动技能才能被如实挡下

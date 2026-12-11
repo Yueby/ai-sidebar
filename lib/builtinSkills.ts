@@ -84,43 +84,19 @@ Skills are published as a SKILL.md file inside a repository directory, for examp
 - If a skill with the same name already exists, say so and ask whether to replace it before saving.
 `;
 
-/** memory:记忆存为技能(memory-notes),写入需用户同意 */
+/** memory:用专用工具管理每轮自动注入的记忆 */
 const MEMORY = `---
 name: memory
-description: Remember durable facts, preferences and standing agreements about the user, and recall them when relevant. Use when the user asks you to remember something, tells you how they want things done, or when a stated preference should persist across conversations.
+description: Remember or forget durable facts and preferences across conversations. Use when the user asks you to remember or forget something, or states a preference that should persist.
 ---
 
 # Memory
 
-Memory in this sidebar is a skill named \`memory-notes\`: a short Markdown list of what is worth carrying into future conversations. Reading it is a skill load; writing it is a skill save.
+Use \`save_memory\` to record a durable fact or preference the user stated or asked you to remember. Write one standalone sentence per entry. Use the same tool to remove an entry the user asks you to forget. Confirm the change in one line.
 
-## Recalling
+Never store credentials, tokens, personal identifiers, health or financial details, third-party information, or temporary task state.
 
-Load \`memory-notes\` with \`read_skill\` when the current request could depend on what the user has asked you to remember (their preferences, their projects, how they like output formatted). If it does not exist yet, there is simply nothing remembered — do not treat that as an error.
-
-## Writing
-
-Add an entry when one of these is true:
-
-- The user explicitly asks you to remember something.
-- The user states a durable preference about how you should work ("always answer in Chinese", "keep summaries under five lines", "I use pnpm").
-- The user corrects you in a way that should not have to happen twice.
-
-Do not write:
-
-- Anything transient or already visible in the current conversation.
-- Sensitive data: credentials, API keys, tokens, personal identifiers, health or financial details, or anything about a third party. Say you will not store it instead.
-- Anything the user has not agreed to keep. If it is not an explicit "remember this", ask first.
-
-How to write:
-
-1. Load \`memory-notes\` with \`read_skill\` if it exists, so you extend it rather than replace it.
-2. Add one bullet per fact, prefixed with the date (\`YYYY-MM-DD\`), phrased so it stands alone without the conversation that produced it. Keep the list short — prefer the durable over the incidental, and drop entries that have gone stale.
-3. Save it back with \`save_skill\` using the same name and description, and tell the user in one line what you recorded.
-
-## Keeping it useful
-
-When you notice a remembered entry is wrong or out of date, correct or remove it in the same way — silently keeping a stale preference is worse than not remembering it at all.
+The system prompt supplies remembered entries automatically. The user can review and remove their entries.
 `;
 
 /** 内置技能文本(顺序即 catalog 里的顺序) */

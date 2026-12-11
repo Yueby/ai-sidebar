@@ -42,7 +42,7 @@
 | Markdown | react-markdown + remark-gfm + **shiki**(VS Code 引擎,github-light/github-dark 双主题 CSS 变量跟随 .dark,`lib/shiki.ts` 懒初始化+降级纯文本);代码块官方 Badge 风复制按钮 |
 | 权限 | manifest:`storage` / `sidePanel` / `unlimitedStorage` / `scripting` / `activeTab` / `userScripts` / `debugger`(+ host_permissions **`<all_urls>`**——captureVisibleTab 硬要求;决策 25);`minimum_chrome_version: "135"`(userScripts.execute 门槛);Chrome 138+ 需用户在扩展详情页开启 Allow User Scripts(强引导弹窗;设置页权限 tab 已删,决策 40) |
 | 路径别名 | `@/*` → 项目根 |
-| 工具命名 | `<动词>_<域词>`:动词集 {read, search, fetch, click, fill, scroll, screenshot, execute, ask, open, save} × 域词集 {page, element, url, web, js, user, time, **skill**}(`skill` 域与 `save` 动词由技能功能引入:Agent Skills 标准,见决策 52),新工具只许集合内组合(`extract_page` 已改名 `read_page`;`TOOL_LABELS` 保留旧 key 兼容历史会话;协议字符串已随名同步,常量单一来源 lib/types.ts) |
+| 工具命名 | `<动词>_<域词>`:动词集 {read, search, fetch, click, fill, scroll, screenshot, execute, ask, open, save} × 域词集 {page, element, url, web, js, user, time, **skill**, **memory**}(`skill` 见决策 52,`memory` 见决策 56),新工具只许集合内组合(`extract_page` 已改名 `read_page`;`TOOL_LABELS` 保留旧 key 兼容历史会话;协议字符串已随名同步,常量单一来源 lib/types.ts) |
 | 模型可见文本 | **一律英文**(Model-facing text):工具 description/参数 description、返回模板与截断标注、错误分支、非 vision 图片描述、system prompt 全文;UI 显示文案(TOOL_LABELS 中文值等)保持中文,以后收敛 i18n |
 
 ## 关键 UI 决策(已实现)
@@ -80,6 +80,7 @@ lib/
   refGroups.ts        # 网页引用的纯决策逻辑(会话级引用组记忆/焦点切换/初同步资格/草稿改写;零浏览器依赖,tests/ref-groups.test.ts 覆盖)
   skillFormat.ts      # 技能格式层(纯逻辑,不得引入持久化/扩展 API):parseSkillMarkdown(含未加引号含冒号的 YAML 兜底与缩进敏感的嵌套字段)、validateSkillName/normalizeSkillName、renderSkillsCatalog(只含 enabled 且非仅手动唤起)、sanitizeSkill、mergeBuiltinSkills、withContentBudget
   skillStore.ts       # 技能存储层(local:skills 键):listSkills/saveSkill/deleteSkill/setSkillEnabled + "读-改-写"串行化(读永不写盘;跨窗口竞态已记档接受)
+  memoryFormat.ts / memoryStore.ts  # 记忆清洗与提示词预算 / local:memories 串行写入、订阅与备份恢复
   skillRuntime.ts     # 技能运行时状态:会话 → 技能名 → 正文指纹(markSkillLoaded/clearLoadedSkills);斜杠命令与 read_skill 共用,正文变化即重新注入
   builtinSkills.ts    # 三个内置技能文本(skill-creator/skill-installer/memory):走同一条解析路径,可禁用不可删,正文随代码刷新
   pageRefs.ts         # renderPageRefsBlock/parsePageRefs/stripPageRefs/collectPageRefs(纯函数,<page-refs> 块)

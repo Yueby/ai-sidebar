@@ -11,6 +11,8 @@ import {
   Languages,
   Sparkles,
   Layers,
+  Brain,
+  ScrollText,
 } from 'lucide-react';
 import type { Settings, ProviderConfig, AuxThinkingLevel, ReasoningLevel } from '@/lib/types';
 import { reasoningLabelText } from '@/lib/reasoningLabels';
@@ -19,6 +21,7 @@ import { toast } from '@/components/ui/toast';
 import { testConnection } from '@/lib/models';
 import { SearchSettingsView } from './SearchSettingsView';
 import { SettingsPromptView } from './SettingsPromptView';
+import { SettingsMemoryView } from './SettingsMemoryView';
 import { SettingsSkillsView } from './SettingsSkillsView';
 import { SettingsBackupView } from './SettingsBackupView';
 import { InfoTip } from './InfoTip';
@@ -103,6 +106,7 @@ export function SettingsMainView({
   onCreateSkillWithAi,
 }: SettingsMainViewProps) {
   const [currentTab, setCurrentTab] = useState<SettingsTab>('providers');
+  const [promptSection, setPromptSection] = useState<'rules' | 'memory'>('rules');
   const [testingId, setTestingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteProviderTarget, setDeleteProviderTarget] = useState<ProviderConfig | null>(null);
@@ -860,9 +864,35 @@ export function SettingsMainView({
           </div>
         )}
 
-        {/* VIEW: Prompt Settings (规则 / 技能 / 记忆) */}
+        {/* VIEW: Prompt Settings (提示词与规则 / 记忆) */}
         {currentTab === 'prompt' && (
-          <SettingsPromptView settings={settings} onUpdateSettings={onUpdateSettings} />
+          <div className="space-y-3.5 animate-in fade-in-0 duration-150 motion-reduce:animate-none">
+            <Tabs
+              value={promptSection}
+              onValueChange={(val) => setPromptSection(val as 'rules' | 'memory')}
+            >
+              <TabsList
+                variant="line"
+                aria-label={i18n.t('settings.promptSubTabs.aria')}
+                className="w-full border-b border-border/60 px-0"
+              >
+                <TabsTrigger value="rules" className="text-xs gap-1.5 flex-1">
+                  <ScrollText className="size-3.5" />
+                  <span>{i18n.t('settings.promptSubTabs.rules')}</span>
+                </TabsTrigger>
+                <TabsTrigger value="memory" className="text-xs gap-1.5 flex-1">
+                  <Brain className="size-3.5" />
+                  <span>{i18n.t('settings.promptSubTabs.memory')}</span>
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+
+            {promptSection === 'rules' ? (
+              <SettingsPromptView settings={settings} onUpdateSettings={onUpdateSettings} />
+            ) : (
+              <SettingsMemoryView />
+            )}
+          </div>
         )}
 
         {/* VIEW: Skills Settings */}

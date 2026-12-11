@@ -19,6 +19,7 @@ toolLabels:
   screenshot_page: Capture page screenshot
   read_skill: Load skill
   save_skill: Save skill
+  save_memory: Remember or forget
 
 refBar:
   referencing: Referencing
@@ -263,6 +264,48 @@ settings:
     appearance: Appearance
     backup: Backup
     about: About
+  promptSubTabs:
+    aria: Prompt and memory sections
+    rules: Prompt & Rules
+    memory: Memory
+  memory:
+    title: Memory
+    desc: "Automatically included in every chat (newest ~1,500 chars). Stored only on this device and included in WebDAV sync backups; passwords, API keys, and other secrets are blocked."
+    count: "{count} / {max}"
+    add: Add
+    fullTooltip: "Memory limit reached ({max}). Remove an entry to add more."
+    clearAll: Clear all
+    emptyTitle: Nothing remembered yet
+    emptyDesc: "Ask the AI to remember your preferences or standing facts, or add one yourself. Saved entries apply automatically to every chat."
+    emptyExample: "Try saying: \"Remember that I prefer concise answers.\""
+    emptyAction: Add Memory
+    sourceModel: AI recorded
+    sourceUser: You added
+    edit: Edit memory
+    delete: Delete memory
+    collapseHint: Click to collapse
+    overBudgetHint: "Not sent to AI — exceeds the ~1,500-char limit per chat"
+    footerNote: "Stored only on this device (included in WebDAV sync backups). Up to ~1,500 characters of the newest memories are sent with each chat."
+    deleteConfirmTitle: Delete Memory
+    deleteConfirmDesc: "Remove this memory? \"{preview}\" This cannot be undone."
+    deleteConfirmCancel: Cancel
+    deleteConfirmAction: Delete
+    clearConfirmTitle: Clear All Memories
+    clearConfirmDesc: "Permanently remove all {count} memories? This cannot be undone."
+    clearConfirmCancel: Cancel
+    clearConfirmAction: Clear all
+    addSuccess: Memory added
+    updateSuccess: Memory updated
+    duplicateExists: This memory is already saved
+    deleteSuccess: Memory deleted
+    clearSuccess: All memories cleared
+    loadFailed: Failed to load memories
+    errorEmpty: Please enter something to remember
+    errorSensitive: This looks like it contains sensitive data (e.g. a password or API key) and wasn't saved
+    errorFull: "Memory is full ({max} entries). Remove an entry first."
+    errorDuplicate: Another memory already has this exact text
+    errorNotFound: This memory was already removed or changed
+    errorGeneric: Could not update memory, please try again
   skills:
     title: "Skills ({count})"
     desc: "Agent Skills standard extensions: progressively disclosed on demand via /skill:name or autonomous model activation."
@@ -383,6 +426,17 @@ settings:
     messagesDesc: "Standard /v1/messages endpoint, supporting official Claude API and compatible formats."
     dataSecurityTitle: "Data & Security:"
     dataSecurityDesc: API requests are initiated directly from the browser to target endpoints without passing through any third-party proxy servers. API keys are stored only in local browser extension storage.
+
+memoryDialog:
+  addTitle: Add Memory
+  editTitle: Edit Memory
+  textLabel: Memory
+  textPlaceholder: "e.g. Prefer concise answers; reply in TypeScript by default"
+  textHint: "Applied to every chat and stored locally on this device (included in WebDAV sync backups). Do not include passwords, API keys, or other secrets."
+  validationEmpty: Please enter a memory
+  validationTooLong: "Keep memories under {max} characters"
+  cancel: Cancel
+  save: Save
 
 skillDialog:
   addTitle: New Skill
@@ -562,12 +616,12 @@ sync:
   encryptLabel: Encrypt backup
   encryptDesc: Encrypt the backup file with a password (AES-GCM); the password stays on this device
   encryptPasswordLabel: Encryption password
-  encryptWarning: Without encryption, API keys and chat history are stored in plain text on the WebDAV provider.
+  encryptWarning: Without encryption, API keys, chat history, and memories are stored in plain text on the WebDAV provider.
   upload: Upload
   restore: Restore
-  remoteHint: Uploading overwrites the remote backup; restoring overwrites local settings, chat history, and synced skills.
+  remoteHint: Uploading overwrites the remote backup. Restoring overwrites local settings, chat history, and any skills and memories included in the backup.
   restoreConfirmTitle: Restore from WebDAV
-  restoreConfirmDesc: This will overwrite local settings, chat history, and included skills with the remote backup ({time}). This action cannot be undone.
+  restoreConfirmDesc: This will overwrite local settings, chat history, and any skills and memories included in the remote backup ({time}). This action cannot be undone.
   restoreConfirmSessions: "Chats: {count}"
   restoreConfirmSkills: "Skills: {count}"
   restoreConfirmSkillsLegacy: Older backup without skills — local skills will be kept
@@ -596,6 +650,7 @@ sync:
     invalidFile: Not a valid backup file
     corruptFile: The backup file is corrupted or incomplete
     streaming: A reply is in progress — finish or stop it before restoring
+    memoryRestoreFailed: Could not restore memories. Try again.
 
 reasoning:
   off:

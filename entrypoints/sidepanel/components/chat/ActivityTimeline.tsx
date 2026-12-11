@@ -79,6 +79,8 @@ function toolCategoryIcon(name: string) {
     case 'read_skill':
     case 'save_skill':
       return Sparkles;
+    case 'save_memory':
+      return Brain;
     case 'ask_user':
       return HelpCircle;
     case 'compact_context':

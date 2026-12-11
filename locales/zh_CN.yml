@@ -19,6 +19,7 @@ toolLabels:
   screenshot_page: 截取页面画面
   read_skill: 加载技能
   save_skill: 保存技能
+  save_memory: 记住或忘记
 
 refBar:
   referencing: 正在引用
@@ -263,6 +264,48 @@ settings:
     appearance: 外观
     backup: 备份
     about: 关于
+  promptSubTabs:
+    aria: 提示词与记忆分区
+    rules: 提示词与规则
+    memory: 记忆
+  memory:
+    title: 记忆
+    desc: "每次对话自动生效（按最新优先，约 1500 字上限）。仅保存在本设备，会包含在 WebDAV 同步备份中，自动拦截密码、密钥等敏感信息。"
+    count: "{count} / {max}"
+    add: 添加
+    fullTooltip: "已达 {max} 条上限，请先删除旧记忆再添加"
+    clearAll: 清空
+    emptyTitle: 还没有记住任何内容
+    emptyDesc: "可以在对话里让 AI 记住你的习惯或背景信息，也可以在这里手动添加。保存后会自动应用到每次对话。"
+    emptyExample: "试试对 AI 说：“记住我偏好简洁的回答。”"
+    emptyAction: 添加第一条记忆
+    sourceModel: AI 记录
+    sourceUser: 手动添加
+    edit: 编辑记忆
+    delete: 删除记忆
+    collapseHint: 点击收起
+    overBudgetHint: "暂不发送给 AI：已超出每次对话约 1500 字上限"
+    footerNote: "仅保存在本设备（会包含在 WebDAV 同步备份中）。每次对话会自动带入最新约 1500 字以内的记忆。"
+    deleteConfirmTitle: 删除记忆
+    deleteConfirmDesc: "确定删除这条记忆吗？「{preview}」此操作不可撤销。"
+    deleteConfirmCancel: 取消
+    deleteConfirmAction: 删除
+    clearConfirmTitle: 清空全部记忆
+    clearConfirmDesc: "将永久删除全部 {count} 条记忆，此操作不可撤销。"
+    clearConfirmCancel: 取消
+    clearConfirmAction: 确认清空
+    addSuccess: 已添加记忆
+    updateSuccess: 已更新记忆
+    duplicateExists: 已有相同内容的记忆
+    deleteSuccess: 已删除记忆
+    clearSuccess: 已清空全部记忆
+    loadFailed: 加载记忆列表失败
+    errorEmpty: 请输入要记住的内容
+    errorSensitive: 内容可能包含密码、密钥等敏感信息，已拒绝保存
+    errorFull: "记忆已满（最多 {max} 条），请先删除部分条目"
+    errorDuplicate: 已有完全相同的记忆，请修改内容或删除重复项
+    errorNotFound: 该记忆已不存在或已变更，请重试
+    errorGeneric: 更新记忆失败，请重试
   skills:
     title: "技能 ({count})"
     desc: "Agent Skills 标准能力扩展：按需渐进披露载入，通过 /skill:name 或模型自主调度。"
@@ -383,6 +426,17 @@ settings:
     messagesDesc: "标准 /v1/messages 接口，支持 Claude 官方 API 及兼容格式。"
     dataSecurityTitle: "数据与安全："
     dataSecurityDesc: API 请求直接由浏览器发起连接至目标端点，不经过任何第三方代理服务器；API Key 仅保存在本地浏览器扩展存储中。
+
+memoryDialog:
+  addTitle: 添加记忆
+  editTitle: 编辑记忆
+  textLabel: 记忆内容
+  textPlaceholder: "例如：偏好简洁直接的回答；写代码默认使用 TypeScript"
+  textHint: "仅保存在本设备（会包含在 WebDAV 同步备份中），会自动带入每次对话。请勿写入密码、API Key 等敏感信息。"
+  validationEmpty: 请输入记忆内容
+  validationTooLong: "请控制在 {max} 字符以内"
+  cancel: 取消
+  save: 保存
 
 skillDialog:
   addTitle: 新建技能
@@ -562,12 +616,12 @@ sync:
   encryptLabel: 加密备份
   encryptDesc: 用密码加密备份文件（AES-GCM），密码仅保存在本机
   encryptPasswordLabel: 加密密码
-  encryptWarning: 未加密时 API Key 与对话内容将明文存储在 WebDAV 服务商。
+  encryptWarning: 未加密时，API Key、对话内容和记忆将以明文存储在 WebDAV 服务商。
   upload: 上传
   restore: 恢复
-  remoteHint: 上传会覆盖远端备份；恢复会覆盖本地设置、会话记录及已同步技能。
+  remoteHint: 上传会覆盖远端备份。恢复会覆盖本地设置、会话记录及备份中包含的技能和记忆。
   restoreConfirmTitle: 从 WebDAV 恢复
-  restoreConfirmDesc: 将用远端备份（{time}）覆盖本地的设置、会话记录及包含的技能，此操作不可撤销。
+  restoreConfirmDesc: 将用远端备份（{time}）覆盖本地设置、会话记录及备份中包含的技能和记忆。此操作不可撤销。
   restoreConfirmSessions: "会话：{count} 个"
   restoreConfirmSkills: "技能：{count} 个"
   restoreConfirmSkillsLegacy: 旧版备份不含技能，将保留本地技能
@@ -596,6 +650,7 @@ sync:
     invalidFile: 不是有效的备份文件
     corruptFile: 备份文件已损坏或不完整
     streaming: 当前有回复正在进行，请完成或停止后再恢复
+    memoryRestoreFailed: 无法恢复记忆，请重试。
 
 reasoning:
   off:

@@ -24,6 +24,8 @@ import { collectPageRefs, PAGE_REFS_TAG, parsePageRefs, renderPageRefsBlock } fr
 import { expandAttachedFilesForLlm } from './attachments';
 import { renderSkillsCatalog } from './skillFormat';
 import { listSkills } from './skillStore';
+import { renderMemoryBlock, type Memory } from './memoryFormat';
+import { listMemories } from './memoryStore';
 import { clearAllLoadedSkills, clearLoadedSkills, markSkillsInText } from './skillRuntime';
 
 export type { AgentEvent } from '@earendil-works/pi-agent-core';
@@ -126,6 +128,7 @@ export function buildSystemPrompt(
   customPrompt = '',
   /** 已安装技能(渐进披露第一层:catalog 只给名字与描述;正文由 read_skill 按需载入) */
   skills: Skill[] = [],
+  memories: Memory[] = [],
 ): string {
   const now = new Date();
   // 语言策略:未设置 = 跟随用户消息语言(原行为);设置 = 全局语言优先,用户消息明确指定时以用户为准
@@ -153,6 +156,8 @@ export function buildSystemPrompt(
   // 规则注入:常驻,超预算按序丢整条(与 docs/status-and-open-issues.md 的四期规格预算一致)
   const rulesBlock = renderRulesBlock(rules);
   if (rulesBlock) parts.push('', rulesBlock);
+  const memoryBlock = renderMemoryBlock(memories);
+  if (memoryBlock) parts.push('', memoryBlock);
   // 技能 catalog:无技能时整层省略(零 token);正文不在提示词里,加载靠 read_skill
   const skillsCatalog = renderSkillsCatalog(skills);
   if (skillsCatalog) {
@@ -223,6 +228,8 @@ export interface RunAgentOptions {
   systemPrompt?: string;
   /** 已安装技能(调用方提供则直接用;省略时由 runTurnCore 每轮从存储读一次) */
   skills?: Skill[];
+  /** 显式指定记忆时覆盖每轮从存储读取的快照 */
+  memories?: Memory[];
   /** 会话 id,转发给支持提示缓存的提供商 */
   sessionId?: string;
   signal?: AbortSignal;
@@ -457,6 +464,7 @@ function buildAgentInputs(options: RunAgentOptions, transcript: ChatMessage[]): 
     options.rules ?? [],
     options.systemPrompt ?? '',
     options.skills ?? [],
+    options.memories ?? [],
   );
   return { models, model, tools, systemPrompt };
 }
@@ -477,7 +485,7 @@ export function sessionAgentFor(sessionId: string): Agent | undefined {
  * - 复用轮刷新每轮可变配置(provider/工具/系统提示词/模型/思考档/压缩裁剪);
  * - options.history 提供时覆盖转录(首次初始化/编辑重发截断/恢复导入)。
  */
-function ensureSessionAgent(options: RunAgentOptions): Agent {
+function ensureSessionAgent(options: RunAgentOptions, readMemories: () => Promise<Memory[]>): Agent {
   const sid = options.sessionId;
   const existing = sid ? sessionAgents.get(sid) : undefined;
   // 白名单/初始化的转录来源:显式覆盖 > Agent 自持
@@ -508,10 +516,10 @@ function ensureSessionAgent(options: RunAgentOptions): Agent {
       const injected = nextInjectedQueued(queued);
       if (injected) drainedSteerings.add(injected);
       const whitelistSource = injected ? [...loopMessages, injected] : loopMessages;
-      const rebuilt = buildAgentInputs(options, whitelistSource);
+      const rebuilt = buildAgentInputs({ ...options, memories: await readMemories() }, whitelistSource);
       return {
         context: {
-          systemPrompt: context.context.systemPrompt,
+          systemPrompt: rebuilt.systemPrompt,
           messages: loopMessages,
           tools: rebuilt.tools,
         },
@@ -619,8 +627,9 @@ async function runTurnCore(
 ): Promise<RunAgentResult> {
   // 技能目录每轮读一次(存储往返便宜,且 round 中途新增的技能下一轮自然生效);
   // 显式传入时以调用方为准(测试与嵌入场景)
-  const skills = options.skills ?? (await listSkills());
-  const agent = ensureSessionAgent({ ...options, skills });
+  const readMemories = async () => options.memories ?? (await listMemories().catch(() => []));
+  const [skills, memories] = await Promise.all([options.skills ?? listSkills(), readMemories()]);
+  const agent = ensureSessionAgent({ ...options, skills, memories }, readMemories);
 
   let newMessages: ChatMessage[] = [];
   const unsubscribe = agent.subscribe((event) => {

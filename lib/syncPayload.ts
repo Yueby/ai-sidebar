@@ -2,10 +2,12 @@ import { i18n } from '#i18n';
 import type { Session, Settings, Skill } from '@/lib/types';
 import { listSessions } from '@/lib/sessionStore';
 import { listSkills } from '@/lib/skillStore';
+import { listMemories } from '@/lib/memoryStore';
+import type { Memory } from '@/lib/memoryFormat';
 
 /**
  * 同步载荷(审计拍板:全量快照单文件,不做增量合并):
- *   JSON(设置 + 全部会话 + 技能)→ gzip → 可选 AES-GCM 加密 → 二进制
+ *   JSON(设置 + 全部会话 + 技能 + 记忆)→ gzip → 可选 AES-GCM 加密 → 二进制
  * 文件格式:
  *   明文:gzip 字节(魔数 0x1f8b 天然可识别)
  *   加密:'AISYN1' + salt(16) + iv(12) + AES-GCM 密文(密码 PBKDF2-SHA256 150k 派生)
@@ -21,12 +23,13 @@ export interface SyncBundle {
   sessions: Session[];
   activeSessionId: string | null;
   skills?: Skill[];
+  memories?: Memory[];
 }
 
 /** 收集本地全量数据(settings 由调用方传入当前 store 值) */
 export async function buildSyncBundle(settings: Settings, activeSessionId: string | null): Promise<SyncBundle> {
-  const [sessions, skills] = await Promise.all([listSessions(), listSkills()]);
-  return { version: 2, exportedAt: Date.now(), settings, sessions, activeSessionId, skills };
+  const [sessions, skills, memories] = await Promise.all([listSessions(), listSkills(), listMemories()]);
+  return { version: 2, exportedAt: Date.now(), settings, sessions, activeSessionId, skills, memories };
 }
 
 /** 压缩:恒用 gzip(备份文件必须跨版本/跨设备可读;自描述魔数 0x1f8b) */
@@ -92,7 +95,8 @@ function isSyncBundle(value: unknown): value is SyncBundle {
     typeof json.settings === 'object' &&
     json.settings !== null &&
     !Array.isArray(json.settings) &&
-    (json.skills === undefined || Array.isArray(json.skills))
+    (json.skills === undefined || Array.isArray(json.skills)) &&
+    (json.memories === undefined || Array.isArray(json.memories))
   );
 }
 

@@ -33,6 +33,7 @@ import { clearPendingDraftSaves } from './store/sessionSlice';
 import { clearApprovalModeState } from './store/settingsSlice';
 import { replaceAllSessions } from '@/lib/sessionStore';
 import { replaceAllSkills } from '@/lib/skillStore';
+import { replaceAllMemories } from '@/lib/memoryStore';
 import { clearAllLoadedSkills } from '@/lib/skillRuntime';
 import { disposeAllSessionAgents, cancelQueuedMessage } from '@/lib/agent';
 import { disposeAllRuntimes } from '@/lib/sessionRuntime';
@@ -522,6 +523,10 @@ export default function App() {
         if (!skillsResult.ok) {
           throw new Error(skillsResult.error);
         }
+      }
+      if (Array.isArray(bundle.memories)) {
+        const result = await replaceAllMemories(bundle.memories);
+        if (!result.ok) throw new Error(i18n.t('sync.error.memoryRestoreFailed'));
       }
       // 防 400ms 防抖窗口内的旧会话对象在恢复后落盘回滚(major-4)
       clearPendingDraftSaves();
