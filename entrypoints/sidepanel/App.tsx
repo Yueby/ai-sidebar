@@ -29,7 +29,7 @@ import { useCompact } from './hooks/useCompact';
 import { useQuickPrompts } from './hooks/useQuickPrompts';
 import { useFollowUpSuggestions } from './hooks/useFollowUpSuggestions';
 import { resolveAiLanguage } from '@/lib/language';
-import { clearPendingDraftSaves, clearSessionModeState } from './store/sessionSlice';
+import { clearPendingDraftSaves } from './store/sessionSlice';
 import { clearApprovalModeState } from './store/settingsSlice';
 import { replaceAllSessions } from '@/lib/sessionStore';
 import { replaceAllSkills } from '@/lib/skillStore';
@@ -525,7 +525,6 @@ export default function App() {
       }
       // 防 400ms 防抖窗口内的旧会话对象在恢复后落盘回滚(major-4)
       clearPendingDraftSaves();
-      clearSessionModeState();
       clearApprovalModeState();
       gate.resetGates();
       const store = useAppStore.getState();

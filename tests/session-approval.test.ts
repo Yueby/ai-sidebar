@@ -45,26 +45,6 @@ test.afterEach(() => {
   browser.storage.local.get = originalStorageGet; browser.storage.local.set = originalStorageSet;
 });
 
-test('Session mode: JSONL + sanitize + actual IDB list preserve full; missing/invalid/new default ask', async () => {
-  const session: Session = { id: 'full', title: 'full', messages: [], createdAt: 1000, updatedAt: 2000, approvalMode: 'full' };
-  assert.equal(jsonlToSession(sessionToJsonl(session)).approvalMode, 'full');
-  assert.equal(sanitizeSessions([session])[0]?.approvalMode, 'full');
-  assert.equal(sanitizeSessions([{ ...session, approvalMode: 'invalid' }])[0]?.approvalMode, 'ask');
-  const { approvalMode: _, ...legacy } = session;
-  assert.equal(jsonlToSession(sessionToJsonl(legacy)).approvalMode, 'ask');
-  assert.equal(createSession().approvalMode, 'ask');
-  await replaceAllSessions([]); await saveSession(session);
-  const restored = await listSessions(); assert.equal(restored[0]?.approvalMode, 'full');
-  await replaceAllSessions(restored); assert.equal((await listSessions())[0]?.approvalMode, 'full');
-  const bundle = await buildSyncBundle(DEFAULT_SETTINGS, session.id);
-  const parsed = await parseSyncBlob(await serializeSyncBundle(bundle));
-  assert.equal(parsed.kind, 'bundle');
-  if (parsed.kind === 'bundle') assert.equal(sanitizeSessions(parsed.bundle.sessions)[0]?.approvalMode, 'full');
-  const encrypted = await serializeSyncBundle(bundle, 'test-password');
-  const decrypted = await decryptSyncBlob(encrypted, 'test-password');
-  assert.equal(sanitizeSessions(decrypted.sessions)[0]?.approvalMode, 'full');
-});
-
 test('full bypasses confirm for real execute_js/save_skill, not ask_user or JS tab validation', async () => {
   modes.set('A', 'full');
   let asks = 0;

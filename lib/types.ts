@@ -296,8 +296,6 @@ export interface SessionCompaction {
 
 export type SessionApprovalMode = 'ask' | 'full';
 export interface Session {
-  /** Persisted per chat. Missing/invalid legacy values mean ask. */
-  approvalMode?: SessionApprovalMode;
   id: string;
   title: string;
   messages: ChatMessage[];

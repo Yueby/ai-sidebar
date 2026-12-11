@@ -347,7 +347,6 @@ export function sanitizeSessions(value: unknown): Session[] {
     const now = Date.now();
     out.push({
       id: s.id,
-      approvalMode: s.approvalMode === 'full' ? 'full' : 'ask',
       title: typeof s.title === 'string' ? s.title : i18n.t('sessionTitle.default'),
       messages,
       createdAt: isSafeTimestamp(s.createdAt) ? s.createdAt : now,
@@ -366,7 +365,7 @@ export function uid(): string {
 
 export function createSession(title = i18n.t('sessionTitle.default'), draft?: SessionDraft): Session {
   const now = Date.now();
-  return { id: uid(), title, approvalMode: 'ask', messages: [], createdAt: now, updatedAt: now, ...(draft ? { draft } : {}) };
+  return { id: uid(), title, messages: [], createdAt: now, updatedAt: now, ...(draft ? { draft } : {}) };
 }
 
 /**

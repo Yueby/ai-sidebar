@@ -1,6 +1,5 @@
-import type { Session, SessionDraft, SessionApprovalMode } from '@/lib/types';
-import { saveSession, writeSessionApprovalMode } from '@/lib/sessionStore';
-import { notifySessionApprovalModeChanged } from '../gateAdapter';
+import type { Session, SessionDraft } from '@/lib/types';
+import { saveSession } from '@/lib/sessionStore';
 
 /** 空草稿(每次新建对象,避免共享可变引用) */
 const cloneEmptyDraft = (): SessionDraft => ({
@@ -82,53 +81,6 @@ export function clearPendingDraftSaves(): void {
 	}
 }
 
-// ── 会话模式单调票据与代际守卫(防 ABA、在途 IO 迟到复活、取消保护) ──
-let globalModeTicket = 0;
-let modeGeneration = 0;
-const sessionTickets = new Map<string, number>();
-const sessionModeDirty = new Map<string, boolean>();
-
-/** 仅返回当前已生效模式，普通持久化 provider 绝不能返回 pending full */
-export function getEffectiveSessionMode(sessionId: string): SessionApprovalMode | undefined {
-  return latestSessionsGetter?.().find((s) => s.id === sessionId)?.approvalMode;
-}
-
-export function isSessionModeDirty(sessionId: string): boolean {
-  return sessionModeDirty.get(sessionId) === true;
-}
-
-// dirty 标志是模块级 Map(命令代码同步读写),渲染侧经 useSyncExternalStore 订阅:
-// 直接在 render 里读 Map 不是响应式的,"重试"提示会滞后/残留。
-const modeDirtyListeners = new Set<() => void>();
-
-export function subscribeSessionModeDirty(listener: () => void): () => void {
-  modeDirtyListeners.add(listener);
-  return () => {
-    modeDirtyListeners.delete(listener);
-  };
-}
-
-function setModeDirty(sessionId: string, dirty: boolean): void {
-  if ((sessionModeDirty.get(sessionId) === true) === dirty) return;
-  if (dirty) sessionModeDirty.set(sessionId, true);
-  else sessionModeDirty.delete(sessionId);
-  for (const listener of [...modeDirtyListeners]) listener();
-}
-
-export function clearSessionModeState(sessionId?: string): void {
-  if (sessionId === undefined) {
-    modeGeneration++;
-    sessionTickets.clear();
-    const hadDirty = sessionModeDirty.size > 0;
-    sessionModeDirty.clear();
-    if (hadDirty) for (const listener of [...modeDirtyListeners]) listener();
-  } else {
-    // 设为墓碑标记 -1，确保无论在途写何时结束都绝不匹配
-    sessionTickets.set(sessionId, -1);
-    setModeDirty(sessionId, false);
-  }
-}
-
 export interface SessionSlice {
   sessions: Session[];
   activeSessionId: string | null;
@@ -140,8 +92,6 @@ export interface SessionSlice {
   commitSessions: (next: Session[], changedIds: string[]) => void;
   patchDraftOf: (sessionId: string, mutator: (d: SessionDraft) => SessionDraft) => void;
   patchActiveDraft: (mutator: (d: SessionDraft) => SessionDraft) => void;
-  /** 会话权限模式切换(带串行持久化与序号守卫) */
-  setSessionApprovalMode: (sessionId: string, mode: SessionApprovalMode) => Promise<boolean>;
 }
 
 type SliceSet = (
@@ -195,87 +145,6 @@ export function createSessionSlice(set: SliceSet, get: SliceGet): SessionSlice {
     patchActiveDraft: (mutator) => {
       const id = get().activeSessionId;
       if (id) get().patchDraftOf(id, mutator);
-    },
-
-    setSessionApprovalMode: async (sessionId, mode) => {
-      const currentSessions = get().sessions;
-      const target = currentSessions.find((s) => s.id === sessionId);
-      if (!target) return false;
-
-      const effectiveMode = target.approvalMode === 'full' ? 'full' : 'ask';
-      const isDirty = sessionModeDirty.get(sessionId) === true;
-      const currentTicket = sessionTickets.get(sessionId);
-      const hasActiveInFlight = currentTicket !== undefined && currentTicket !== -1;
-
-      // 只有在已生效模式与目标一致、非 dirty 失败重试、且无在途操作时，才幂等早返回
-      if (
-        effectiveMode === mode &&
-        !isDirty &&
-        !hasActiveInFlight &&
-        target.approvalMode !== undefined
-      ) {
-        return true;
-      }
-
-      const myGen = modeGeneration;
-      const myTicket = ++globalModeTicket;
-      sessionTickets.set(sessionId, myTicket);
-      const isCurrent = () =>
-        modeGeneration === myGen &&
-        sessionTickets.get(sessionId) === myTicket &&
-        Boolean(get().sessions.some((s) => s.id === sessionId));
-
-      if (mode === 'ask') {
-        // 1. Ask 立即生效: 同步更新 store 并通知 gate 撤销 confirm 与 grants
-        set({
-          sessions: get().sessions.map((item) =>
-            item.id === sessionId ? { ...item, approvalMode: 'ask' } : item,
-          ),
-        });
-        const updated = get().sessions.find((s) => s.id === sessionId);
-        if (updated) updatePendingDraftSession(updated);
-        get().dismissConfirmGates?.(sessionId);
-      }
-
-      try {
-        const saved = await writeSessionApprovalMode(sessionId, mode, {
-          isCurrent,
-          getLatest: () => get().sessions.find((s) => s.id === sessionId),
-          publish: (savedMode) => {
-            // 在同一 FIFO slot 事务提交后同步调用 (不可 await)
-            // 必须 merge 最新 store state (保留 IO 期间新 title / draft / messages)
-            const previousMode = get().sessions.find((item) => item.id === sessionId)?.approvalMode === 'full' ? 'full' : 'ask';
-            set({
-              sessions: get().sessions.map((item) =>
-                item.id === sessionId ? { ...item, approvalMode: savedMode } : item,
-              ),
-            });
-            const published = get().sessions.find((s) => s.id === sessionId);
-            if (published) updatePendingDraftSession(published);
-            if (previousMode !== savedMode) get().dismissConfirmGates?.(sessionId);
-          },
-        });
-
-        if (isCurrent()) {
-          if (saved) {
-            setModeDirty(sessionId, false);
-          } else {
-            // 意图被撤销或失效，若当前仍应为 ask 则标记 dirty
-            if (mode === 'ask') {
-              setModeDirty(sessionId, true);
-            }
-          }
-        }
-        return saved;
-      } catch (err) {
-        console.error('[sessionStore] failed to save session approvalMode:', sessionId, mode, err);
-        if (isCurrent()) {
-          setModeDirty(sessionId, true);
-        }
-        return false;
-      } finally {
-        if (sessionTickets.get(sessionId) === myTicket) sessionTickets.delete(sessionId);
-      }
     },
   };
 }

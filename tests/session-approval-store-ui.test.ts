@@ -8,9 +8,6 @@ import { IDBObjectStore } from 'fake-indexeddb';
 
 import { useAppStore } from '../entrypoints/sidepanel/store';
 import {
-  clearSessionModeState,
-  getEffectiveSessionMode,
-  isSessionModeDirty,
   dropPendingDraftSave,
   clearPendingDraftSaves,
 } from '../entrypoints/sidepanel/store/sessionSlice';
@@ -142,143 +139,8 @@ function setupDOM() {
 test.after(() => {
   setGateHandler(null);
   clearSessionGateState();
-  clearSessionModeState();
+  clearApprovalModeState();
   setGatePolicyReader(null);
-});
-
-test('Bug A & 并发守卫: full 在途保存期间降档为 ask，迟到 full 不覆盖 ask，且不被早 return 吞掉', async () => {
-  await replaceAllSessions([]);
-  clearSessionModeState();
-  clearSessionGateState();
-
-  const sess = createSession('并发测试');
-  sess.approvalMode = 'ask';
-  await saveSession(sess);
-  useAppStore.getState().setSessions([sess]);
-  useAppStore.getState().setActiveSessionId(sess.id);
-
-  // 1. 启动升档为 full (在途)
-  const fullPromise = useAppStore.getState().setSessionApprovalMode(sess.id, 'full');
-
-  // 在途状态: 此时 store.approvalMode 依然是 ask，且普通 provider 仅返回当前已生效的 ask (M1)
-  assert.equal(useAppStore.getState().sessions[0]?.approvalMode, 'ask');
-  assert.equal(getEffectiveSessionMode(sess.id), 'ask');
-
-  // 2. 用户立即降档为 ask: 必须打断在途 full，不能因为 store 仍是 ask 就早 return
-  const askPromise = useAppStore.getState().setSessionApprovalMode(sess.id, 'ask');
-
-  // ask 必须立即生效
-  assert.equal(useAppStore.getState().sessions[0]?.approvalMode, 'ask');
-  assert.equal(getEffectiveSessionMode(sess.id), 'ask');
-
-  await Promise.all([fullPromise, askPromise]);
-
-  // 最终状态核对: store 与持久化均必须为 ask，绝不能被迟到的 full 覆盖
-  assert.equal(useAppStore.getState().sessions[0]?.approvalMode, 'ask');
-  const stored = await listSessions();
-  assert.equal(stored[0]?.approvalMode, 'ask');
-});
-
-test('M1: metadata 与 full 两顺序在 full put 失败时盘保持 ask，成功后旧 ask metadata 不覆盖', async () => {
-  await replaceAllSessions([]);
-  clearSessionModeState();
-
-  // 1. 顺序 A: 先启动 full 切换，在途时立即保存 metadata；注入 full put 失败
-  const sessA = createSession('M1-A');
-  sessA.approvalMode = 'ask';
-  await saveSession(sessA); // put 1: sessA 初始化
-  useAppStore.getState().setSessions([sessA]);
-
-  // 此处开始计数:首次 put 是 full 候选,第二次是普通 metadata。
-  const ioA = interceptPuts({ fail: [1] });
-  let fullOkA = true;
-  try {
-    const fullPromise = useAppStore.getState().setSessionApprovalMode(sessA.id, 'full');
-    const metadataPromise = saveSession({ ...sessA, title: 'new-title-a' });
-    fullOkA = await fullPromise;
-    await metadataPromise;
-  } finally {
-    ioA.restore();
-  }
-  assert.equal(fullOkA, false, 'full put 抛错时模式切换必须失败');
-  assert.equal(useAppStore.getState().sessions.find((s) => s.id === sessA.id)?.approvalMode, 'ask', '运行时必须为 ask');
-  const diskA = (await listSessions()).find((s) => s.id === sessA.id);
-  assert.equal(diskA?.approvalMode, 'ask', '磁盘必须保持 ask，不能被提前写成 full');
-  assert.equal(diskA?.title, 'new-title-a', '元数据保存成功');
-
-  // 2. 顺序 B: metadata 先入队，第二次 put（full 候选）失败。
-  const sessB = createSession('M1-B');
-  sessB.approvalMode = 'ask';
-  await saveSession(sessB);
-  useAppStore.getState().setSessions([...useAppStore.getState().sessions, sessB]);
-
-  const ioB = interceptPuts({ fail: [2] });
-  let fullOkB = true;
-  try {
-    const metadataBefore = saveSession({ ...sessB, title: 'before-full' });
-    const fullWrite = useAppStore.getState().setSessionApprovalMode(sessB.id, 'full');
-    await metadataBefore;
-    fullOkB = await fullWrite;
-  } finally {
-    ioB.restore();
-  }
-  assert.equal(fullOkB, false);
-  await saveSession({ ...sessB, title: 'new-title-b' });
-  const diskB = (await listSessions()).find((s) => s.id === sessB.id);
-  assert.equal(diskB?.approvalMode, 'ask', '失败后写入的 metadata 依然是 ask');
-  assert.equal(diskB?.title, 'new-title-b');
-
-  // 3. 成功升档到 full 后，异步旧 ask metadata 快照不能覆盖 full
-  const sessC = createSession('M1-C');
-  sessC.approvalMode = 'ask';
-  await saveSession(sessC);
-  useAppStore.getState().setSessions([...useAppStore.getState().sessions, sessC]);
-
-  const fullOkC = await useAppStore.getState().setSessionApprovalMode(sessC.id, 'full');
-  assert.equal(fullOkC, true);
-  assert.equal((await listSessions()).find((s) => s.id === sessC.id)?.approvalMode, 'full');
-
-  // 旧异步任务携带带有旧 approvalMode: 'ask' 的快照保存
-  const staleSnapshot: Session = { ...sessC, approvalMode: 'ask', title: 'stale-saved' };
-  await saveSession(staleSnapshot);
-
-  const diskC = (await listSessions()).find((s) => s.id === sessC.id);
-  assert.equal(diskC?.approvalMode, 'full', '成功升档后旧 ask 快照绝不能把 full 覆盖回 ask');
-  assert.equal(diskC?.title, 'stale-saved', '新标题正常保留');
-});
-
-test('M2: full 已落盘 -> ask put 失败 -> 恢复 storage -> retry ask 实际盘 ask', async () => {
-  await replaceAllSessions([]);
-  clearSessionModeState();
-
-  const sess = createSession('M2-Session');
-  sess.approvalMode = 'full';
-  await saveSession(sess);
-  useAppStore.getState().setSessions([sess]);
-
-  assert.equal((await listSessions())[0]?.approvalMode, 'full', '初始磁盘为 full');
-
-  // 1. 降档为 ask 时注入 put 失败
-  const io = interceptPuts({ fail: [1] });
-  let askOk = true;
-  try {
-    askOk = await useAppStore.getState().setSessionApprovalMode(sess.id, 'ask');
-  } finally {
-    io.restore();
-  }
-
-  assert.equal(askOk, false, '第一次降档保存失败');
-  assert.equal(useAppStore.getState().sessions[0]?.approvalMode, 'ask', '运行时保持 ask');
-  assert.equal((await listSessions())[0]?.approvalMode, 'full', '磁盘仍是旧 full');
-  assert.equal(isSessionModeDirty(sess.id), true, 'session 标记为 dirty');
-
-  // 2. 存储恢复正常后，再次调用 setSessionApprovalMode(sess.id, "ask")
-  // 绝不能因为当前 state 已经是 ask 就早 return！必须真正重试写盘
-  const retryOk = await useAppStore.getState().setSessionApprovalMode(sess.id, 'ask');
-  assert.equal(retryOk, true, '重试降档成功');
-  assert.equal(useAppStore.getState().sessions[0]?.approvalMode, 'ask');
-  assert.equal((await listSessions())[0]?.approvalMode, 'ask', '磁盘成功真正更新为 ask');
-  assert.equal(isSessionModeDirty(sess.id), false, 'dirty 标记清除');
 });
 
 test('M3: gateSlice 四类回应缺少/空/错误 requestId 时直接 no-op，门控与请求保持 pending', async () => {
@@ -339,188 +201,6 @@ test('M3: gateSlice 四类回应缺少/空/错误 requestId 时直接 no-op，�
   assert.equal(useAppStore.getState().gates[sessionId], undefined, '卡片已收起');
   assert.ok(response.kind === 'confirm');
   assert.equal(response.approved, true);
-});
-
-test('M4: 同 React root 真实点击菜单/选择 full/确认 -> deferred full 时实际 Cancel/ask -> 原意图被撤销，迟到 full 不生效', async () => {
-  const { window } = setupDOM();
-  const { createRoot } = await import('react-dom/client');
-  const { SessionApprovalControl } = await import('../entrypoints/sidepanel/components/chat/SessionApprovalControl');
-  const { i18n } = await import('#i18n');
-  const container = document.getElementById('root')!;
-  const root = createRoot(container);
-
-  await replaceAllSessions([]);
-  clearSessionModeState();
-  const session = createSession('M4 real control');
-  await saveSession(session);
-  useAppStore.getState().setSessions([session]);
-  useAppStore.getState().setActiveSessionId(session.id);
-  const io = interceptPuts({ hold: 1 });
-  const calls: SessionApprovalMode[] = [];
-  const operations: Promise<boolean>[] = [];
-  const onSetMode = (mode: SessionApprovalMode) => {
-    calls.push(mode);
-    const operation = useAppStore.getState().setSessionApprovalMode(session.id, mode);
-    operations.push(operation);
-    return operation;
-  };
-  function ControlHarness() {
-    const mode = useAppStore((state) => state.sessions.find((item) => item.id === session.id)?.approvalMode ?? 'ask');
-    return React.createElement(SessionApprovalControl, { sessionId: session.id, mode, onSetMode });
-  }
-
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(ControlHarness),
-      );
-    });
-
-    // 从实际触发按钮打开生产菜单，不使用默认打开/测试专用 prop。
-    const triggerBtn = container.querySelector('button')!;
-    assert.ok(triggerBtn, '触发按钮存在');
-    await act(async () => {
-      triggerBtn.click();
-    });
-    await new Promise((r) => setTimeout(r, 20));
-
-    const fullItem = Array.from(document.body.querySelectorAll('[role="menuitemradio"]'))
-      .find((element) => element.textContent?.trim() === i18n.t('approvalMode.full'));
-    assert.ok(fullItem, '生产菜单已实际展开并包含 full 选项');
-    await act(async () => {
-      (fullItem as HTMLElement).click();
-    });
-    await new Promise((r) => setTimeout(r, 10));
-
-    // 3. AlertDialog 打开：找到确认按钮并点击
-    const allButtons = Array.from(document.body.querySelectorAll('button'));
-    const confirmBtn = allButtons.find((button) => button.textContent?.trim() === i18n.t('approvalMode.dialogConfirm'));
-    assert.ok(confirmBtn, '确认按钮存在');
-
-    await act(async () => {
-      (confirmBtn as any).click();
-    });
-
-    await io.started;
-    assert.deepEqual(calls, ['full'], '已派发 full 升档意图，真实 IDB 事务等待提交');
-
-    // 4. 在 deferred full 挂起期间，用户点击取消 (AlertDialogCancel)
-    const afterConfirmButtons = Array.from(document.body.querySelectorAll('button'));
-    const cancelBtn = afterConfirmButtons.find((button) => button.textContent?.trim() === i18n.t('approvalMode.dialogCancel'));
-    assert.ok(cancelBtn, '取消按钮在 saving 期间依然可用且存在');
-    assert.equal((cancelBtn as any).disabled, false, '取消按钮绝不能被 disabled');
-
-    await act(async () => {
-      (cancelBtn as any).click();
-    });
-
-    // 取消操作必须向 store/onSetMode 派发 ask 意图！
-    assert.deepEqual(calls, ['full', 'ask'], '取消操作成功发出 ask 意图');
-
-    // 放行真实 full 事务：旧意图必须被撤销，随后 ask 真正落盘。
-    let results: boolean[] = [];
-    await act(async () => {
-      io.release();
-      results = await Promise.all(operations);
-    });
-    assert.deepEqual(results, [false, true]);
-    assert.equal(useAppStore.getState().sessions[0]?.approvalMode, 'ask');
-    assert.equal((await listSessions())[0]?.approvalMode, 'ask');
-    await new Promise((r) => setTimeout(r, 10));
-
-    // 验证：原意图被撤销，迟到 full 未覆盖，组件依然在 ask 模式
-    assert.ok(
-      container.textContent?.includes(i18n.t('approvalMode.ask')),
-      '组件仍保持在 ask 模式',
-    );
-  } finally {
-    io.restore();
-    await act(async () => root.unmount());
-  }
-});
-
-test('AP08: 在途已派发 full mode write 交叉 deleteSession，最终磁盘与 store 均彻底删除，无旧 full 复活', async () => {
-  await replaceAllSessions([]);
-  clearSessionModeState();
-
-  const sess = createSession('ap08-del');
-  sess.approvalMode = 'ask';
-  await saveSession(sess);
-  useAppStore.getState().setSessions([sess]);
-
-  const io = interceptPuts({ hold: 1 });
-  let fullOk = true;
-  try {
-    const fullPromise = useAppStore.getState().setSessionApprovalMode(sess.id, 'full');
-    await io.started;
-
-    // 在 mode 写已派发且事务处于 active 期间，用户执行生产删除流程
-    clearSessionModeState(sess.id);
-    dropPendingDraftSave(sess.id);
-    useAppStore.getState().setSessions(useAppStore.getState().sessions.filter((s) => s.id !== sess.id));
-    const deletePromise = deleteSession(sess.id);
-
-    // 释放 held mode put
-    io.release();
-
-    fullOk = await fullPromise;
-    await deletePromise;
-  } finally {
-    io.restore();
-  }
-
-  assert.equal(fullOk, false, '被删除的会话 mode write 必须返回 false');
-  const diskSessions = await listSessions();
-  assert.equal(diskSessions.find((s) => s.id === sess.id), undefined, '最终磁盘无该会话');
-  assert.equal(useAppStore.getState().sessions.find((s) => s.id === sess.id), undefined, 'store 无该会话');
-});
-
-test('AP08: 在途已派发 full mode write 交叉 replaceAllSessions 恢复，旧 epoch 不覆盖新库，合法 full 恢复原样保留', async () => {
-  await replaceAllSessions([]);
-  clearSessionModeState();
-
-  const sessA = createSession('ap08-restore-a');
-  sessA.approvalMode = 'ask';
-  await saveSession(sessA);
-  useAppStore.getState().setSessions([sessA]);
-
-  const io = interceptPuts({ hold: 1 });
-  let fullOk = true;
-  try {
-    const fullPromise = useAppStore.getState().setSessionApprovalMode(sessA.id, 'full');
-    await io.started;
-
-    // 生产恢复到达：包含恢复的合法 full 会话
-    const restoredSessionA: Session = { ...sessA, approvalMode: 'full', title: 'restored-a-full' };
-    const restoredSessionB = createSession('ap08-restore-b');
-    restoredSessionB.approvalMode = 'ask';
-    const bundleSessions = [restoredSessionA, restoredSessionB];
-
-    clearPendingDraftSaves();
-    clearSessionModeState();
-    useAppStore.getState().resetGates();
-
-    const restorePromise = replaceAllSessions(bundleSessions, () => {
-      useAppStore.getState().setSessions(bundleSessions);
-    });
-
-    // 释放旧 mode put
-    io.release();
-
-    fullOk = await fullPromise;
-    await restorePromise;
-  } finally {
-    io.restore();
-  }
-
-  assert.equal(fullOk, false, '旧 epoch 的 mode write 必须返回 false');
-  const stored = await listSessions();
-  assert.equal(stored.length, 2);
-  const diskA = stored.find((s) => s.id === sessA.id);
-  assert.equal(diskA?.approvalMode, 'full', '恢复的合法 full 原样保留');
-  assert.equal(diskA?.title, 'restored-a-full', '恢复的数据完整保留');
-  const stateA = useAppStore.getState().sessions.find((s) => s.id === sessA.id);
-  assert.equal(stateA?.approvalMode, 'full', 'store 状态保持 full');
 });
 
 test('模式变更冲销: dismissConfirmGates 仅撤销 confirm，ask_user 卡与其它会话保留', async () => {
@@ -597,9 +277,8 @@ test('全局持久化 approvalMode: 落盘 settings、跨所有现有与新建�
   assert.equal(useAppStore.getState().settings.approvalMode, 'full');
   assert.equal((await settingsItem.getValue()).approvalMode, 'full');
 
-  // 现有会话 A/B 及新建会话 C（即便 session.approvalMode 为 ask）均自动批准
+  // 现有会话 A/B 及新建会话 C 均自动批准(审批模式是全局设置,与会话无关)
   const sessC = createSession('global-new');
-  assert.equal(sessC.approvalMode, 'ask');
   useAppStore.getState().setSessions([sessA, sessB, sessC]);
 
   let handlerCalls = 0;
@@ -725,5 +404,97 @@ test('全局 approvalMode 并发守卫: 在途 full 期间降档 ask + 存储失
   } finally {
     browser.storage.local.set = origSet;
     useAppStore.getState().resetGates();
+  }
+});
+
+test('M4: 同 React root 真实点击菜单/选择 full/确认 -> 写盘挂起时点取消 -> 原意图被撤销,迟到 full 不生效(全局模式)', async () => {
+  const { window } = setupDOM();
+  const { createRoot } = await import('react-dom/client');
+  const { SessionApprovalControl } = await import('../entrypoints/sidepanel/components/chat/SessionApprovalControl');
+  const { i18n } = await import('#i18n');
+  const container = document.getElementById('root')!;
+  const root = createRoot(container);
+
+  clearApprovalModeState();
+  clearSessionGateState();
+  useAppStore.getState().setSettings({ ...DEFAULT_SETTINGS, approvalMode: 'ask' });
+  await settingsItem.setValue({ ...DEFAULT_SETTINGS, approvalMode: 'ask' });
+
+  const origSet = browser.storage.local.set;
+  const firstStarted = deferred<void>();
+  const firstRelease = deferred<void>();
+  let setCount = 0;
+  browser.storage.local.set = async (items: Record<string, unknown>) => {
+    setCount++;
+    if (setCount === 1) {
+      firstStarted.resolve();
+      await firstRelease.promise;
+    }
+    return origSet(items);
+  };
+  const calls: SessionApprovalMode[] = [];
+  const operations: Promise<boolean>[] = [];
+  const onSetMode = (mode: SessionApprovalMode) => {
+    calls.push(mode);
+    const operation = useAppStore.getState().setApprovalMode(mode);
+    operations.push(operation);
+    return operation;
+  };
+  function ControlHarness() {
+    const mode = useAppStore((state) => (state.settings.approvalMode === 'full' ? 'full' : 'ask'));
+    return React.createElement(SessionApprovalControl, { mode, onSetMode });
+  }
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(ControlHarness));
+    });
+    const triggerBtn = container.querySelector('button')!;
+    assert.ok(triggerBtn, '触发按钮存在');
+    await act(async () => {
+      triggerBtn.click();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const fullItem = Array.from(document.body.querySelectorAll('[role="menuitemradio"]'))
+      .find((element) => element.textContent?.trim() === i18n.t('approvalMode.full'));
+    assert.ok(fullItem, '生产菜单已实际展开并包含 full 选项');
+    await act(async () => {
+      (fullItem as HTMLElement).click();
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === i18n.t('approvalMode.dialogConfirm'));
+    assert.ok(confirmBtn, '确认按钮存在');
+    await act(async () => {
+      (confirmBtn as any).click();
+    });
+
+    await firstStarted.promise;
+    assert.deepEqual(calls, ['full'], '已派发 full 升档意图,写盘挂起');
+
+    const cancelBtn = Array.from(document.body.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === i18n.t('approvalMode.dialogCancel'));
+    assert.ok(cancelBtn, '取消按钮在 saving 期间依然存在');
+    assert.equal((cancelBtn as any).disabled, false, '取消按钮绝不能被 disabled');
+    await act(async () => {
+      (cancelBtn as any).click();
+    });
+    assert.deepEqual(calls, ['full', 'ask'], '取消操作发出 ask 意图');
+
+    let results: boolean[] = [];
+    await act(async () => {
+      firstRelease.resolve();
+      results = await Promise.all(operations);
+    });
+    assert.deepEqual(results, [false, true]);
+    assert.equal(useAppStore.getState().settings.approvalMode, 'ask');
+    assert.equal((await settingsItem.getValue()).approvalMode, 'ask', '迟到 full 不得残留在盘面');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(container.textContent?.includes(i18n.t('approvalMode.ask')), '组件仍保持 ask 模式');
+  } finally {
+    browser.storage.local.set = origSet;
+    await act(async () => root.unmount());
   }
 });

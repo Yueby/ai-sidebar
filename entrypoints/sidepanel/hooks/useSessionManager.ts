@@ -14,7 +14,6 @@ import {
   flushDraftSaves,
   dropPendingDraftSave,
   updatePendingDraftSession,
-  clearSessionModeState,
 } from '../store/sessionSlice';
 
 /** AI 标题生成 System Prompt (Model-facing 英文规范;语言由设置注入) */
@@ -322,8 +321,7 @@ export function useSessionManager() {
   const handleDeleteSession = useCallback(
     async (id: string) => {
       // 被删会话的遗留物按归属清理:其排队条目;其挂起门控(无论是否当前视图)冲销
-      // 被删会话的遗留物按归属清理:运行时实例/Agent 实例/排队条目/挂起门控/模式写入票据(无论是否当前视图)
-      clearSessionModeState(id);
+      // 被删会话的遗留物按归属清理:运行时实例/Agent 实例/排队条目/挂起门控(无论是否当前视图)
       disposeRuntime(id);
       disposeSessionAgent(id);
       useAppStore.getState().removeQueuedMessagesForSession(id);

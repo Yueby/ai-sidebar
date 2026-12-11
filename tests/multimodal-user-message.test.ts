@@ -27,7 +27,6 @@ const refs: PageRefs = {
 const session: Session = {
   id: 'multimodal',
   title: 'Attachments',
-  approvalMode: 'ask',
   messages: [],
   createdAt: 1_700_000_000_000,
   updatedAt: 1_700_000_000_000,

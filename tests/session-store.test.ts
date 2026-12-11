@@ -206,3 +206,30 @@ test('删除:deleteSession 只移除目标会话', async () => {
   await deleteSession('drop');
   assert.deepEqual((await listSessions()).map((s) => s.id), ['keep']);
 });
+
+test('删除作废在途/排队写入:迟到的旧快照不得复活已删会话,同 ID 恢复后可再次写入', async () => {
+  await resetStore();
+  const session = makeSession('delete-inflight', 100);
+  await saveSession(session);
+  const oldWrite = saveSession({ ...session, title: 'old snapshot' });
+  const deletion = deleteSession(session.id);
+  await Promise.all([oldWrite, deletion]);
+  await saveSession(session);
+  assert.equal((await listSessions()).find((s) => s.id === session.id), undefined, '已删会话不得被迟到写入复活');
+  const restored = { ...makeSession(session.id, 200), title: 'restored' };
+  await replaceAllSessions([restored]);
+  await saveSession({ ...restored, title: 'post restore' });
+  assert.equal((await listSessions()).find((s) => s.id === session.id)?.title, 'post restore');
+});
+
+test('恢复(replaceAllSessions)期间的旧写入不得覆盖恢复结果', async () => {
+  await resetStore();
+  const session = makeSession('restore-inflight', 100);
+  await saveSession(session);
+  const queued = saveSession({ ...session, title: 'old metadata' });
+  const restored = { ...makeSession(session.id, 300), title: 'restored' };
+  const restore = replaceAllSessions([restored]);
+  const during = saveSession(session);
+  await Promise.all([queued, restore, during]);
+  assert.equal((await listSessions()).find((s) => s.id === session.id)?.title, 'restored');
+});

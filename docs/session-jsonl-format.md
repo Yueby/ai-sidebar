@@ -14,7 +14,7 @@ pi v3 entry 类型（`packages/coding-agent/src/core/session-manager.ts`）：
 | `session`（header） | `version, id, timestamp, cwd, parentSession?` | ✅ 采用（`cwd` 写 `"ai-sidebar"` 占位） |
 | `message` | `message: AgentMessage` | ✅ 采用（现有 `ChatMessage` 直接落） |
 | `compaction` | `summary, firstKeptEntryId, tokensBefore, details?, usage?` | ✅ 采用（替代现有 `Session.compaction.summaryTimestamp`） |
-| `session_info` | `name?, custom?, approvalMode?` | ✅ 采用（承载 `title`/`customTitle` 及会话审批模式） |
+| `session_info` | `name?, custom?` | ✅ 采用（承载 `title`/`customTitle`） |
 | `custom` | `customType, data?` | ✅ 采用（承载草稿 `ai-sidebar/draft`） |
 | `thinking_level_change` / `model_change` | — | ⬜ 暂不采用（我们的思考档/模型是全局设置，非会话内切换） |
 | `branch_summary` / `label` | — | ⬜ 不采用（无分支/书签需求，决策 37） |
@@ -45,7 +45,7 @@ pi v3 entry 类型（`packages/coding-agent/src/core/session-manager.ts`）：
 - `timestamp`：entry 级 ISO 字符串；`message.timestamp` 保留毫秒数（pi 形状不变）。
 - **user 消息 content 保持现有单一表示**：纯文本 + `<page-refs>` 块 + 内联 `<picked-element …/>`（不拆成 entry 字段）。
 - `session_info.name` 承载 `Session.title`；`custom: true` 表示用户手动命名（对应 `customTitle`）。
-- `session_info.approvalMode` 承载 `Session.approvalMode`：`ask` 请求确认、`full` 完全访问；缺省及非法值归一为 `ask`。本地重开、备份导入和 WebDAV 恢复均保留合法模式。临时 grant、请求 ID 和撤销票据不写入记录。
+- 操作审批模式(ask/full)自 v0.3.1 起是全局设置(`Settings.approvalMode`),不再写入会话记录;老记录里残留的 `session_info.approvalMode` 读取时直接忽略。临时 grant、请求 ID 和撤销票据同样不写入记录。
 - `compaction.firstKeptEntryId` 指向保留区首条 message entry（等价现有 `summaryTimestamp`，但更稳：不依赖时间戳唯一性）；摘要正文即 pi 的 `summary`。
 - 草稿（`draft`）作为 `custom` entry 追加在尾部；`data` 与 `SessionDraft` 同形。
 - `updatedAt` 由最后一条 entry 的 `timestamp` 推导（避免额外字段）。

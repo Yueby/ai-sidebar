@@ -48,7 +48,7 @@ const refs: PageRefs = {
 };
 const draft = { input: '', pickedElements: [], refTabs: [] };
 const session: Session = {
-  id: 'attachments', approvalMode: 'ask', title: 'Attachments', messages: [], createdAt: 1, updatedAt: 1,
+  id: 'attachments', title: 'Attachments', messages: [], createdAt: 1, updatedAt: 1,
 };
 
 test('classifies raster images and supported text or code files', () => {

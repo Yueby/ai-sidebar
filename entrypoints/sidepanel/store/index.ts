@@ -11,14 +11,12 @@ import { createErrorSlice, type ErrorSlice } from './errorSlice';
 import {
   createSessionSlice,
   selectCurrentSession,
-  getEffectiveSessionMode,
   type SessionSlice,
 } from './sessionSlice';
 import { createSettingsSlice, type SettingsSlice } from './settingsSlice';
 import { createChatSlice, type ChatSlice } from './chatSlice';
 import { setRuntimeStateSink, bridgeAgentEvent } from '@/lib/sessionRuntime';
 import { setAgentEventSink } from '@/lib/agent';
-import { setSessionModeProvider } from '@/lib/sessionStore';
 
 export type AppStore = GateSlice & ErrorSlice & SessionSlice & SettingsSlice & ChatSlice;
 export { selectCurrentSession };
@@ -61,11 +59,6 @@ setGatePolicyReader((sessionId: string) => {
   const mode = state.settings.approvalMode === 'full' ? 'full' : 'ask';
   if (!state.loaded && state.sessions.length === 0) return { mode };
   return state.sessions.some((s) => s.id === sessionId) ? { mode } : undefined;
-});
-
-// 跨异步写路径持久化模式协调器: 拦截所有 saveSession 调用，确保旧快照永远不会覆盖最新模式
-setSessionModeProvider((sessionId: string) => {
-  return getEffectiveSessionMode(sessionId);
 });
 
 // Agent 事件出口:每个会话 Agent 常驻订阅一次,事件写入该会话 runtime(pi 设计)

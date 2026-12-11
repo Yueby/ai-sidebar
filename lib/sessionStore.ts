@@ -1,5 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb';
-import type { Session, SessionApprovalMode } from './types';
+import type { Session } from './types';
 import { sanitizeSessions } from './storage';
 import { sessionToJsonl, jsonlToSession } from './sessionRecord';
 
@@ -16,14 +16,6 @@ import { sessionToJsonl, jsonlToSession } from './sessionRecord';
 const DB_NAME = 'ai-sidebar-sessions';
 const DB_VERSION = 1;
 const SESSION_STORE = 'sessions'; // JSONL 文本行
-
-type SessionModeProvider = (sessionId: string) => SessionApprovalMode | undefined;
-let activeModeProvider: SessionModeProvider | null = null;
-
-/** 只返回运行态已生效模式,绝不能返回 pending full 意图。 */
-export function setSessionModeProvider(provider: SessionModeProvider | null): void {
-  activeModeProvider = provider;
-}
 
 /** 行:JSONL 文本 + 冗余 updatedAt(排序用,免解析) */
 interface SessionRecordRow {
@@ -62,7 +54,6 @@ function fromRow(row: SessionRecordRow): Session {
     id: parsed.id,
     title: parsed.title,
     customTitle: parsed.customTitle,
-    approvalMode: parsed.approvalMode,
     messages: parsed.messages,
     createdAt: parsed.createdAt,
     updatedAt: row.updatedAt,
@@ -136,60 +127,8 @@ export function saveSession(session: Session): Promise<void> {
     if (!isCurrent()) return;
     const db = await getDB();
     if (!isCurrent()) return;
-    // 队首 + DB 就绪后才读取已生效 mode;读取到 put 之间没有 await。
-    const liveMode = activeModeProvider?.(session.id);
-    const toPersist = liveMode ? { ...session, approvalMode: liveMode } : session;
-    await writeRows(db, [toRow(toPersist)]);
+    await writeRows(db, [toRow(session)]);
     knownIds.add(session.id);
-  });
-}
-
-export interface SessionApprovalModeWriteOptions {
-  /** 调用者的单调意图票据,删除/恢复还会由存储层独立校验。 */
-  isCurrent: () => boolean;
-  /** 队首/补写时读取最新完整 Session,保留 title/draft/messages 等元数据。 */
-  getLatest: () => Session | undefined;
-  /** 必须同步合并当前运行态、更新防抖快照并通知 gate,不可返回 Promise。 */
-  publish: (mode: SessionApprovalMode) => void;
-}
-
-/**
- * 显式模式写绕过普通 provider。true = 已提交且在同一 FIFO slot 同步发布;
- * false = 已失效/被撤销。任何 IO 或补写失败均 reject,调用方需显示失败/dirty。
- * full 运行态不得在调用方 await 后发布,否则后续 metadata 可先把 ask 写回磁盘。
- */
-export function writeSessionApprovalMode(
-  id: string,
-  candidate: SessionApprovalMode,
-  options: SessionApprovalModeWriteOptions,
-): Promise<boolean> {
-  const isAlive = sessionWriteGuard(id);
-  return enqueueWrite(async () => {
-    if (!isAlive() || !options.isCurrent()) return false;
-    const db = await getDB();
-    if (!isAlive() || !options.isCurrent()) return false;
-    const latest = options.getLatest();
-    if (!latest || latest.id !== id) return false;
-    await writeRows(db, [toRow({ ...latest, approvalMode: candidate })]);
-    knownIds.add(id);
-    // 已派发的事务不能取消。删除/恢复已入同一 FIFO,它们会最终覆盖旧 IO。
-    if (!isAlive()) return false;
-    if (options.isCurrent()) {
-      options.publish(candidate);
-      return true;
-    }
-    // full 事务提交期间发生 ask:同 slot 补写后才允许后续 metadata 开始。
-    // 新 full 意图尚未生效时也保守回写当前有效 ask,再由新意图独立提交。
-    if (candidate === 'full') {
-      const current = options.getLatest();
-      if (current?.id === id) {
-        const effectiveMode = activeModeProvider?.(id) ?? current.approvalMode ?? 'ask';
-        if (effectiveMode !== 'full') {
-          await writeRows(db, [toRow({ ...current, approvalMode: 'ask' })]);
-        }
-      }
-    }
-    return false;
   });
 }
 

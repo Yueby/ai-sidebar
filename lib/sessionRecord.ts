@@ -41,7 +41,6 @@ export interface SessionInfoEntry extends SessionEntryBase {
   name: string;
   /** 用户手动命名(customTitle) */
   custom: boolean;
-  approvalMode?: Session['approvalMode'];
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {
@@ -128,7 +127,6 @@ export function sessionToJsonl(session: Session): string {
     timestamp: iso(session.createdAt),
     name: session.title,
     custom: session.customTitle === true,
-    approvalMode: session.approvalMode === 'full' ? 'full' : 'ask',
   });
   prevId = entries[entries.length - 1]!.id;
 
@@ -237,7 +235,6 @@ export interface ParsedSessionRecord {
   updatedAt: number;
   title: string;
   customTitle: boolean;
-  approvalMode: 'ask' | 'full';
   /** 全部 message entries 的消息(线性链;含重建的摘要消息,消费方 effectiveMessages 照常工作) */
   messages: ChatMessage[];
   /** 压缩标记(与 Session.compaction 同形) */
@@ -273,7 +270,6 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
   const messages: ChatMessage[] = [];
   let title = '';
   let customTitle = false;
-  let approvalMode: 'ask' | 'full' = 'ask';
   let draft: SessionDraft | undefined;
   let compaction: ParsedSessionRecord['compaction'] | undefined;
   let lastTs = Date.parse(header.timestamp);
@@ -286,7 +282,6 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
       const info = e as Extract<SessionEntry, { type: 'session_info' }>;
       title = info.name ?? '';
       customTitle = info.custom === true;
-      approvalMode = info.approvalMode === 'full' ? 'full' : 'ask';
     } else if (e.type === 'message') {
       messages.push((e as Extract<SessionEntry, { type: 'message' }>).message);
     } else if (e.type === 'compaction') {
@@ -339,7 +334,6 @@ export function jsonlToSession(jsonl: string): ParsedSessionRecord {
     updatedAt: lastTs,
     title: title || i18n.t('sessionTitle.default'),
     customTitle,
-    approvalMode,
     messages,
     compaction,
     draft,

@@ -105,3 +105,8 @@
   - `setGateHandler` 换 handler 只拒绝待决卡片,不作废任何会话已批准的执行票据;票据只随该会话的模式切换/删除/恢复/停止失效。
   - 队列取消:已被 agent loop drain、尚未进入转录的排队消息记入 `drainedFollowUps`,逐条取消时视为已消费,避免重排队列导致重复发送。
   - 待定(产品决策):备份导入/WebDAV 恢复来的会话是否把 `full` 降为 `ask`。当前按上条“保留合法模式”,未改。
+55. **操作审批模式改为全局设置,删除每会话机制**(v0.3.1 引入、v0.3.3 补漏、清理于 2026-12):`Settings.approvalMode`(ask/full)落盘 `chrome.storage.local`,对所有聊天(含新建)生效,决策 54 的"随会话持久化"作废。
+  - 写入走 `settingsSlice.setApprovalMode`:单调票据 + 代际守卫 + 串行写队列;降档 ask 立即生效并撤销全部 confirm 卡与在途票据,升档 full 落盘成功后才发布,写盘失败标 dirty 供重试。
+  - `setSettings`(storage watch 回显)在审批写入在途时保留 store 里的模式,防止被排队中的旧 full 覆盖(v0.3.3)。
+  - 备份/WebDAV 恢复**不恢复**备份里的 `approvalMode`,保留当前值——完全访问必须经 UI 升档确认才生效(回答了决策 54 末尾"恢复是否降级 full"的待定项)。
+  - 已删除:`Session.approvalMode`、`sessionSlice.setSessionApprovalMode` 与 dirty/票据状态、`sessionStore.writeSessionApprovalMode`/`setSessionModeProvider`、JSONL `session_info.approvalMode` 读写及对应 ~1000 行测试;会话存储自身的删除/恢复竞态改由 `session-store` 测试覆盖。老记录里残留字段读取时忽略。
