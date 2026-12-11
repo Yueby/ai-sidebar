@@ -89,6 +89,21 @@ function GatePinner({ gateRequest }: { gateRequest: GateRequest | null }) {
   return null;
 }
 
+/** 发送新用户消息即贴底:不使用库的 scrollAnchor——锚点逻辑在子项数量不变但 DOM 重组时
+ *  会回跳到「第一个未处理的锚点」(= 第一条用户消息),表现为发消息后滚动条弹回顶部。 */
+function SendPinner({ lastUserTimestamp }: { lastUserTimestamp: number | undefined }) {
+  const scroller = useMessageScroller();
+  const prevRef = useRef(lastUserTimestamp);
+  useEffect(() => {
+    if (lastUserTimestamp !== undefined && prevRef.current !== lastUserTimestamp) {
+      scroller.scrollToEnd();
+    }
+    prevRef.current = lastUserTimestamp;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随最后一条用户消息变化触发
+  }, [lastUserTimestamp]);
+  return null;
+}
+
 export function MessageList({
   messages,
   isStreaming,
@@ -287,6 +302,14 @@ export function MessageList({
     compactionInfo,
   ]);
 
+  const lastUserTimestamp = useMemo(() => {
+    for (let i = filteredMessages.length - 1; i >= 0; i--) {
+      const m = filteredMessages[i]!;
+      if (m.role === 'user') return m.timestamp;
+    }
+    return undefined;
+  }, [filteredMessages]);
+
   const tailIsAssistantTurn =
     baseRows.length > 0 && baseRows[baseRows.length - 1]?.kind === 'assistant-turn';
   const showStandaloneLiveTurn = hasLiveItem && !tailIsAssistantTurn;
@@ -483,7 +506,7 @@ export function MessageList({
         </div>
       ) : (
         /* 官方 MessageScroller:autoScroll 仅在读者位于底部时跟随(上翻自动退避、回底恢复),
-         * scrollAnchor 把每轮首条用户消息锚在视口近顶(AI 回复原地长进屏幕),
+         * 不用 scrollAnchor(会回跳到第一条用户消息),发送新消息由 SendPinner 贴底,
          * preserveScrollOnPrepend 保住历史加载位置;key=sessionKey 切会话重挂载走 defaultScrollPosition */
         <MessageScrollerProvider
           key={sessionKey}
@@ -492,6 +515,7 @@ export function MessageList({
           scrollPreviousItemPeek={64}
         >
           <GatePinner gateRequest={gateRequest ?? null} />
+          <SendPinner lastUserTimestamp={lastUserTimestamp} />
           <MessageScroller className="flex-1 min-h-0">
             <MessageScrollerViewport aria-label="Messages" preserveScrollOnPrepend className="message-scroll-fade-mask px-2 pt-2.5 pb-2.5">
               {/* 位置键隐式契约:键依赖 pi agent-loop 的 message_end 与 newMessages 推送
@@ -505,7 +529,7 @@ export function MessageList({
                       <MessageScrollerItem
                         key={row.key}
                         messageId={row.messageId}
-                        scrollAnchor
+                        scrollAnchor={false}
                       >
                         <MessageItem
                           message={row.message}

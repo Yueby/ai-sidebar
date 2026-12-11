@@ -55,7 +55,6 @@ import { editingHostOf, fieldStructureOf, renderFieldText } from '@/lib/fieldTex
 import type { A11yNode } from '@/lib/a11yTree';
 // type-only:编译期擦除,不引入运行时代码(载荷形状与 sidepanel 侧同源)
 import type { PageActionResult, ResolvedActionElement } from '@/lib/pageContext';
-import { installSelectionOverlay } from './selectionOverlay';
 
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
@@ -1827,8 +1826,6 @@ export default defineContentScript({
 
       return { ok: false, url: urlBefore, reason: 'invalid_value' };
     }
-
-    installSelectionOverlay({ isPickerActive: () => pickActive });
 
     browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message?.type === PICK_ELEMENT_MESSAGE) {

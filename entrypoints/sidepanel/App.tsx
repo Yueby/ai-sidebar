@@ -28,7 +28,6 @@ import { usePageContextRefs } from './hooks/usePageContextRefs';
 import { useCompact } from './hooks/useCompact';
 import { useQuickPrompts } from './hooks/useQuickPrompts';
 import { useFollowUpSuggestions } from './hooks/useFollowUpSuggestions';
-import { useSelectionAction } from './hooks/useSelectionAction';
 import { resolveAiLanguage } from '@/lib/language';
 import { clearPendingDraftSaves, clearSessionModeState } from './store/sessionSlice';
 import { clearApprovalModeState } from './store/settingsSlice';
@@ -231,33 +230,6 @@ export default function App() {
     },
     [patchActiveDraft, followUps]
   );
-
-  // ── 划词 / 右键快捷动作消费 ────────────────────────────────────
-  useSelectionAction({
-    enabled: loaded && Boolean(activeSessionId),
-    aiLanguage: resolveAiLanguage(settings.language),
-    onRunAction: (action, built) => {
-      setCurrentView('chat');
-      followUps.clearSuggestions();
-      if (
-        typeof action.tabId === 'number' &&
-        pageContextOn &&
-        !draft.refTabs.some((t) => t.id === action.tabId)
-      ) {
-        pageRefs.addRefTab({
-          id: action.tabId,
-          title: action.pageTitle ?? '',
-          url: action.pageUrl ?? '',
-        });
-      }
-      if (built.autoSend && activeModelInfo) {
-        void chat.handleSendMessage(built.prompt, undefined, undefined, { preserveDraft: true });
-      } else {
-        patchActiveDraft((d) => ({ ...d, input: d.input.trim() ? `${d.input}\n\n${built.prompt}` : built.prompt }));
-        setComposerNonce((n) => n + 1);
-      }
-    },
-  });
 
   // ── 技能创作专属预填与会话导航 ──────────────────────────────────
   const creatingSkillWithAiRef = useRef(false);

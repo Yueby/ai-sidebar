@@ -529,11 +529,6 @@ appearance:
   lightDesc: Always use light theme
   dark: Dark
   darkDesc: Always use dark theme
-  selectionTitle: Web Interaction
-  selectionToolbarLabel: Selection Quick Bar
-  selectionToolbarDesc: Show floating Explain, Translate, Summarize, and Ask actions when selecting text on web pages
-  selectionEnabled: On
-  selectionDisabled: Off
 
 backup:
   title: Backup & Restore

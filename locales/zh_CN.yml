@@ -529,11 +529,6 @@ appearance:
   lightDesc: 始终使用浅色主题
   dark: 深色
   darkDesc: 始终使用深色主题
-  selectionTitle: 网页交互
-  selectionToolbarLabel: 划词快捷工具栏
-  selectionToolbarDesc: 在网页选中文字时显示悬浮工具栏，一键解释、翻译、总结或提问
-  selectionEnabled: 已开启
-  selectionDisabled: 已关闭
 
 backup:
   title: 配置备份与恢复
