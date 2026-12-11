@@ -52,7 +52,6 @@ header:
 
 composer:
   placeholder: 输入消息... (Enter 发送，Shift+Enter 换行，/ 唤起命令)
-  placeholderCompact: 正在压缩上下文…
   disabledPlaceholder: 请先配置 AI 提供商与模型...
   modelNotSelected: 未选择模型
   noModel: 暂无模型，请在设置中添加
@@ -63,7 +62,6 @@ composer:
   pickElement: 框选页面元素
   clearPicked: 清除已选元素 ({count})
   openTabs: 已打开的标签页
-  current: 当前
   noTabs: 无可用网页标签页
   thinkingDepth: 思考深度
   thinkingOff: 关闭
@@ -81,8 +79,6 @@ composer:
   reasoningFixedTitle: 该模型固定使用「{level}」思考深度
   addAttachment: 添加图片或文件
   addAttachmentTooltip: "添加图片或文本/代码文件（支持粘贴或拖拽，图片与文件各最多 {max} 个）"
-  addImage: 添加图片
-  addImageTooltip: "添加图片（支持粘贴或拖拽，最多 {max} 张）"
   removeImage: 移除图片
   attachmentDropHint: 松开以添加图片或文件
   imageDropHint: 松开以添加图片
@@ -114,7 +110,6 @@ messages:
   refCount: 引用 {total} 项
   thinking: 思考中...
   thinkingDone: 思考过程
-  thinkingExpand: 点击展开完整思考过程
   denied: 用户拒绝授权执行该操作
   pendingGates: (共 {total} 个待确认)
   waitingReply: 等待回复
@@ -124,7 +119,6 @@ messages:
   userDenied: 用户拒绝
   failed: 失败
   completed: 完成
-  invoked: 已调用
   callArgs: 调用参数：
   result: 返回结果：
   resultTruncated: (已截断展示前 500 字，共 {total} 字)
@@ -248,7 +242,6 @@ app:
   overflowSuggest: 当前上下文超出模型窗口，建议压缩
   persistFailed: 回复已显示但未能保存，重开面板可能丢失
   compact: 压缩
-  ignoreSuggest: 忽略建议
   compacting: 正在压缩上下文…
   compactSuccess: 上下文压缩完成
   helpTitle: 可用快捷命令
@@ -314,8 +307,6 @@ settings:
     emptyTitle: 暂无自定义规则
     emptyDesc: "添加规则以设定 AI 的回答风格、代码偏好或约束要求，启用后自动随每次对话注入。"
     emptyAction: 新建第一条规则
-    maxLimitReached: "已达上限 (最多 {max} 条)"
-    maxLimitHint: 最多支持配置 20 条规则
     nameLabel: 规则名称
     namePlaceholder: "如：精简回答、优先中文、代码禁止省略"
     contentLabel: 规则内容
@@ -367,7 +358,6 @@ settings:
     defaultProviderName: 提供商
     noBaseUrl: 无 Base URL
     modelsCount: "{count} 个模型"
-    testing: 测试中…
     test: 测试
     clickToActivate: 点击设为当前
     editTitle: 编辑提供商
@@ -390,7 +380,6 @@ settings:
     chatCompletionsDesc: "标准 /v1/chat/completions 接口，支持 OpenAI、DeepSeek、OpenRouter、Ollama、Kimi、GLM 等主流端点。"
     responsesTitle: OpenAI 兼容 · Responses
     responsesDesc: "标准 /v1/responses 接口协议。"
-    messagesTitle: Anthropic Messages
     messagesDesc: "标准 /v1/messages 接口，支持 Claude 官方 API 及兼容格式。"
     dataSecurityTitle: "数据与安全："
     dataSecurityDesc: API 请求直接由浏览器发起连接至目标端点，不经过任何第三方代理服务器；API Key 仅保存在本地浏览器扩展存储中。
@@ -522,7 +511,6 @@ search:
 appearance:
   title: 外观
   themeLabel: 主题模式
-  themeDesc: 选择侧边栏界面的显示主题
   system: 跟随系统
   systemDesc: 自动适应操作系统浅色或深色外观
   light: 浅色
@@ -673,29 +661,6 @@ quickPrompts:
 sessionTitle:
   default: 新会话
   untitled: 未命名会话
-
-permissions:
-  webAccess:
-    name: 网页访问
-    description: 读取与操作网页的宿主权限：页面截图与图片兜底取图的硬依赖；页面读取、元素清单、点击/填充由 content_scripts 声明同样随安装授予。
-  storage:
-    name: 本地存储
-    description: 保存你的提供商配置与 API Key（仅存本机，不上传）
-  sidePanel:
-    name: 侧边栏
-    description: 在浏览器侧边栏展示对话界面
-  scripting:
-    name: 脚本注入
-    description: 向网页注入读取与交互脚本（页面读取、元素点击/填充的执行基础）
-  activeTab:
-    name: 当前标签页
-    description: 你点击工具栏图标时，对当前标签页的临时访问授权
-  userScripts:
-    name: 用户脚本
-    description: execute_js 的首选执行通道：隔离环境、不受页面 CSP 限制（Chrome 135+）；面板启动时会引导开启，未开启时自动降级执行
-  unlimitedStorage:
-    name: 无限存储
-    description: 本地会话历史不设容量上限
 
 exportFile:
   image: '[图片]'

@@ -20,6 +20,7 @@ import {
   shouldSeedCurrentPage,
 } from '@/lib/refGroups';
 import { useAppStore, selectCurrentSession } from '../store';
+import { EMPTY_DRAFT } from '../store/sessionSlice';
 // 元素徽章的消息文本表示(与编辑器插入的是同一序列化函数,避免两种表示漂移)
 import { buildBadgeAttrs } from '../components/chat/extensions/editorSerialize';
 
@@ -31,11 +32,6 @@ import { buildBadgeAttrs } from '../components/chat/extensions/editorSerialize';
  * 域服务边界:store=共享状态唯一家(草稿经 sessionSlice.patchActiveDraft 写入);
  * 编排 hook=异步流程(框选/同步时序)+ ephemeral ref(pendingPickRef);派生值=消费点就地 useMemo。
  */
-/** 决策用空草稿:会话草稿缺省时按"无引用、开关默认开"参与决策(不写回 store) */
-function cloneEmptyDraftForDecision(): SessionDraft {
-  return { input: '', refTabs: [], pickedElements: [] };
-}
-
 export function usePageContextRefs() {
   const setErrorMessage = useAppStore((s) => s.setErrorMessage);
   const patchActiveDraft = useAppStore((s) => s.patchActiveDraft);
@@ -248,7 +244,7 @@ export function usePageContextRefs() {
       if (current.draft?.pageContextEnabled === false) return;
       if (!current) return;
       const groups = groupsOf(current.id);
-      const currentDraft = current.draft ?? cloneEmptyDraftForDecision();
+      const currentDraft = current.draft ?? EMPTY_DRAFT;
       const next = decideFocusSwitch({ draft: currentDraft, groups, tabId, meta });
       appliedRef.current = { sessionId: current.id, tabId };
       if (!next) return;

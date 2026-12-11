@@ -52,7 +52,6 @@ header:
 
 composer:
   placeholder: Type a message... (Enter to send, Shift+Enter for newline, / for commands)
-  placeholderCompact: Compacting context…
   disabledPlaceholder: Configure an AI provider and model first...
   modelNotSelected: No model selected
   noModel: No models yet — add one in settings
@@ -63,7 +62,6 @@ composer:
   pickElement: Pick page element
   clearPicked: Clear picked elements ({count})
   openTabs: Open tabs
-  current: Current
   noTabs: No open web tabs
   thinkingDepth: Thinking depth
   thinkingOff: Off
@@ -81,8 +79,6 @@ composer:
   reasoningFixedTitle: "Fixed thinking depth: {level}"
   addAttachment: Attach image or file
   addAttachmentTooltip: "Attach images or text/code files (paste or drop supported, up to {max} each)"
-  addImage: Attach image
-  addImageTooltip: "Attach images (paste or drop supported, max {max})"
   removeImage: Remove image
   attachmentDropHint: Drop images or files to attach
   imageDropHint: Drop images to attach
@@ -114,7 +110,6 @@ messages:
   refCount: "{total} references"
   thinking: Thinking...
   thinkingDone: Thinking
-  thinkingExpand: Click to expand the full thinking
   denied: The user denied permission for this action
   pendingGates: ({total} awaiting confirmation)
   waitingReply: Waiting for reply
@@ -124,7 +119,6 @@ messages:
   userDenied: Denied by user
   failed: Failed
   completed: Completed
-  invoked: Called
   callArgs: "Arguments:"
   result: "Result:"
   resultTruncated: (showing first 500 of {total} characters)
@@ -248,7 +242,6 @@ app:
   overflowSuggest: Context exceeds the model window — compaction recommended
   persistFailed: Reply is shown but could not be saved; reopening the panel may lose it
   compact: Compact
-  ignoreSuggest: Dismiss
   compacting: Compacting context…
   compactSuccess: Context compacted successfully
   helpTitle: Available quick commands
@@ -314,8 +307,6 @@ settings:
     emptyTitle: No custom rules yet
     emptyDesc: "Add rules to guide the AI's response style, code preferences, or constraints."
     emptyAction: Create First Rule
-    maxLimitReached: "Limit reached (max {max})"
-    maxLimitHint: Up to 20 rules supported
     nameLabel: Rule Name
     namePlaceholder: "e.g. Concise responses, Prefer TypeScript"
     contentLabel: Rule Content
@@ -367,7 +358,6 @@ settings:
     defaultProviderName: Provider
     noBaseUrl: No Base URL
     modelsCount: "{count} models"
-    testing: Testing…
     test: Test
     clickToActivate: Click to set as active
     editTitle: Edit provider
@@ -390,7 +380,6 @@ settings:
     chatCompletionsDesc: "Standard /v1/chat/completions endpoint, supporting OpenAI, DeepSeek, OpenRouter, Ollama, Kimi, GLM and more."
     responsesTitle: OpenAI Compatible · Responses
     responsesDesc: "Standard /v1/responses protocol."
-    messagesTitle: Anthropic Messages
     messagesDesc: "Standard /v1/messages endpoint, supporting official Claude API and compatible formats."
     dataSecurityTitle: "Data & Security:"
     dataSecurityDesc: API requests are initiated directly from the browser to target endpoints without passing through any third-party proxy servers. API keys are stored only in local browser extension storage.
@@ -522,7 +511,6 @@ search:
 appearance:
   title: Appearance
   themeLabel: Theme Mode
-  themeDesc: Select the display theme for the sidebar interface
   system: Follow System
   systemDesc: Automatically adapt to system light or dark appearance
   light: Light
@@ -673,29 +661,6 @@ quickPrompts:
 sessionTitle:
   default: New chat
   untitled: Untitled session
-
-permissions:
-  webAccess:
-    name: Web access
-    description: Host permission to read and operate on web pages — required for page screenshots and for the image fallback capture; page reading, element listing and click/fill come from the content_scripts declaration, granted at install as well.
-  storage:
-    name: Local storage
-    description: Stores your provider configuration and API keys (on this machine only, never uploaded)
-  sidePanel:
-    name: Side panel
-    description: Shows the chat interface in the browser side panel
-  scripting:
-    name: Script injection
-    description: Injects reading and interaction scripts into pages (the basis for page reading and element click/fill)
-  activeTab:
-    name: Active tab
-    description: Temporary access to the current tab when you click the toolbar icon
-  userScripts:
-    name: User scripts
-    description: The preferred channel for execute_js — isolated context, exempt from page CSP (Chrome 135+); the panel offers to enable it at startup and falls back when it is off
-  unlimitedStorage:
-    name: Unlimited storage
-    description: No size cap on local session history
 
 exportFile:
   image: '[image]'

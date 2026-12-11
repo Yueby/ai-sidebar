@@ -3,7 +3,7 @@ import { saveSession, writeSessionApprovalMode } from '@/lib/sessionStore';
 import { notifySessionApprovalModeChanged } from '../gateAdapter';
 
 /** 空草稿(每次新建对象,避免共享可变引用) */
-export const cloneEmptyDraft = (): SessionDraft => ({
+const cloneEmptyDraft = (): SessionDraft => ({
   input: '',
   refTabs: [],
   pickedElements: [],
@@ -71,11 +71,6 @@ export function updatePendingDraftSession(session: Session): void {
 /** 摘除某会话的待发草稿(删除会话/发送清空草稿前,防复活) */
 export function dropPendingDraftSave(id: string): void {
   pendingDraftSaves.delete(id);
-}
-
-/** 仅供测试: 获取待落盘会话数量 */
-export function getPendingDraftSaveCountForTest(): number {
-  return pendingDraftSaves.size;
 }
 
 /** 清空全部待落盘草稿(WebDAV 恢复前调用:防 400ms 窗口内的旧会话对象回滚已恢复数据) */

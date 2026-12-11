@@ -16,7 +16,7 @@
   - 通用工具:read_time(设备本地时间,免弹卡)/ ask_user(经 UI 门控向用户提问,未注册 UI 处理器时快速 cancelled)/ execute_js(confirm 型,在引用页执行 JS:主路线 `chrome.userScripts.execute`,降级 scripting MAIN world)/ fetch_url(抓取任意公开 URL 正文,私有内网拒绝)/ compact_context(模型申请压缩)/ search_element(交互元素清单,ARIA role+可访问名称+序号消歧,默认 focused tab)
   - 网络搜索:设置页"搜索"页签配置十源(duckduckgo/searxng/brave/tavily/bocha/serper/exa/zhipu/metaso/bing),`search_web` 条件注册(未配置不占工具面)
   - BYOK 多提供商:三种协议 —— **OpenAI 兼容 · Chat Completions / OpenAI 兼容 · Responses / Anthropic Messages**(OpenAI / DeepSeek / OpenRouter / Kimi / GLM / Ollama / 自定义 baseUrl+key+model)
-- **二期**:划词快捷提问(未做);会话重命名(AI 命名 + 行内改名)、多模型快捷切换(输入框全提供商分组菜单)、会话导出 Markdown(历史行 hover)已完成
+- **二期**:划词快捷提问(已于 v0.3.2 移除,不再规划);会话重命名(AI 命名 + 行内改名)、多模型快捷切换(输入框全提供商分组菜单)、会话导出 Markdown(历史行 hover)已完成
 - **三期(规格 v2,详见 docs/status-and-open-issues.md)**:ARIA 定位与页面动作原语——search/click/fill/scroll/screenshot 五工具 + 会话级 grant + Before/After 反馈;步①②③已实施(search_element 发现层 + click/fill/scroll/screenshot_page 页面动作原语 + 会话级 grant + 权限架构定案),步④返回模板 v2 待做
 
 ## UI 方向(已确认)
@@ -96,7 +96,7 @@ lib/
   quickPrompts.ts     # 新会话动态快捷指令:FALLBACK_PROMPTS/isPromptWorthyUrl/generateQuickPrompts(辅助模型,失败 throw 由 hook 回退)
   sessionExport.ts    # 会话导出 Markdown:buildSessionMarkdown/downloadSessionMarkdown(思考/工具折叠,consumed 去重)
   language.ts         # AI 语言偏好:AI_LANGUAGES(12 白名单)/resolveAiLanguage(null→浏览器语言)
-  permissions.ts      # 权限声明与展示(INSTALL_PERMISSIONS/WEB_ACCESS_PERMISSION)+ openExtensionDetails(设置页签与引导弹窗共用)
+  permissions.ts      # openExtensionDetails(userScripts 引导弹窗用;权限展示数据层已随权限 tab 删除)
   utils.ts            # cn()/getErrorMessage
 components/ui/        # shadcn 组件(保持官方原样)
 ```
