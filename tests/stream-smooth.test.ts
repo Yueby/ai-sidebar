@@ -63,6 +63,12 @@ test('splitMarkdownBlocks: 普通段落、标题与代码块正确拆块且不�
   assert.equal(blocks[3], '尾段正文。');
 });
 
+test('splitMarkdownBlocks: 松散无序列表与带空行引用保持整块', () => {
+  assert.equal(splitMarkdownBlocks(['- a', '', '- b', '', '- c'].join('\n')).length, 1);
+  assert.equal(splitMarkdownBlocks(['> a', '', '> b'].join('\n')).length, 1);
+  assert.equal(splitMarkdownBlocks(['段落', '', '- b'].join('\n')).length, 2);
+});
+
 test('splitMarkdownBlocks: 松散有序列表与缩进续行保持整块，不重置编号', () => {
   const md = ['1. 第一项', '', '   缩进说明', '', '2. 第二项', '', '后续段落'].join('\n');
   const blocks = splitMarkdownBlocks(md);

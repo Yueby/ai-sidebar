@@ -670,12 +670,6 @@ quickPrompts:
     desc: 提炼可落地的待办事项
     prompt: 根据当前网页的内容，提取出可以落地的实用行动建议或待办清单。
 
-apiType:
-  openaiCompletions: OpenAI Chat Completions
-  openaiResponses: OpenAI Responses
-  anthropicMessages: Anthropic Messages
-  googleGenerativeAi: Google Gemini
-
 sessionTitle:
   default: 新会话
   untitled: 未命名会话

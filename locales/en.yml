@@ -670,12 +670,6 @@ quickPrompts:
     desc: Turn this into a to-do list
     prompt: Based on the current page, suggest practical, actionable next steps or a to-do list.
 
-apiType:
-  openaiCompletions: OpenAI Chat Completions
-  openaiResponses: OpenAI Responses
-  anthropicMessages: Anthropic Messages
-  googleGenerativeAi: Google Gemini
-
 sessionTitle:
   default: New chat
   untitled: Untitled session

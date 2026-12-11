@@ -58,8 +58,12 @@ export function createSettingsSlice(set: SliceSet, get: SliceGet): SettingsSlice
   return {
     settings: DEFAULT_SETTINGS,
 
-    setSettings: (settings) => {
+    setSettings: (incoming) => {
       const prevMode = get().settings.approvalMode === 'full' ? 'full' : 'ask';
+      // 审批模式写入在途时,watch 回显的是排队中的旧写入结果(如已被用户撤回的 full),
+      // 不得覆盖 store 里用户的最新选择;模式以 setApprovalMode 的票据流程为准。
+      const settings: Settings =
+        activeApprovalTicket !== null ? { ...incoming, approvalMode: prevMode } : incoming;
       const nextMode = settings.approvalMode === 'full' ? 'full' : 'ask';
       setAppearance(settings.appearance);
       set({ settings });

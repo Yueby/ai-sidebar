@@ -280,7 +280,7 @@ export function ProviderDialog({
     setFetchErrorMsg(null);
 
     try {
-      const { models: updatedModels, updatedCount } = await syncModelsWithModelsDev(draft.models);
+      const { models: updatedModels, updatedCount } = await syncModelsWithModelsDev(draft.models, undefined, { forceRefresh: true });
       setDraft((prev) => ({ ...prev, models: updatedModels }));
       if (updatedCount > 0) {
         setFetchResultMsg(i18n.t('providerDialog.syncUpdated', { count: updatedCount }));

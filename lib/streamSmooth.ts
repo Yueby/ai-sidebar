@@ -50,6 +50,8 @@ export function nextRevealLength(text: string, displayed: number, dtMs: number):
 const LINK_REF_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s+/m;
 const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})/;
 const ORDERED_LIST_RE = /^\s{0,3}\d+[.)]\s+/;
+const BULLET_LIST_RE = /^\s{0,3}[-*+]\s+/;
+const BLOCKQUOTE_RE = /^\s{0,3}>/;
 const INDENTED_CONTINUATION_RE = /^(?: {2,}|\t)/;
 
 /**
@@ -92,8 +94,13 @@ export function splitMarkdownBlocks(content: string): string[] {
     }
 
     if (sawBlankSinceContent && current.length > 0) {
+      const blockHead = current[0] ?? '';
       const shouldKeepAttached =
-        INDENTED_CONTINUATION_RE.test(line) || ORDERED_LIST_RE.test(line);
+        INDENTED_CONTINUATION_RE.test(line) ||
+        ORDERED_LIST_RE.test(line) ||
+        // 松散列表 / 带空行的引用:同类标记续接,避免拆成多个 <ul> / <blockquote>
+        (BULLET_LIST_RE.test(line) && (BULLET_LIST_RE.test(blockHead) || ORDERED_LIST_RE.test(blockHead))) ||
+        (BLOCKQUOTE_RE.test(line) && BLOCKQUOTE_RE.test(blockHead));
       if (!shouldKeepAttached) {
         const flushed = current.join('\n').trimEnd();
         if (flushed) blocks.push(flushed);

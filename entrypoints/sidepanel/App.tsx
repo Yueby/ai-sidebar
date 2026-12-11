@@ -538,7 +538,11 @@ export default function App() {
       await replaceAllSessions(sessions, () => {
         store.setSessions(sessions);
       });
-      await store.updateSettings(sanitizeSettings(bundle.settings));
+      // 备份里的 approvalMode 不得静默生效(完全访问需 UI 显式确认),恢复时保留当前模式
+      await store.updateSettings({
+        ...sanitizeSettings(bundle.settings),
+        approvalMode: store.settings.approvalMode === 'full' ? 'full' : 'ask',
+      });
       const restoredActive =
         bundle.activeSessionId && sessions.some((s) => s.id === bundle.activeSessionId)
           ? bundle.activeSessionId

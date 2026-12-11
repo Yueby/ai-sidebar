@@ -253,8 +253,9 @@ export function applyModelMeta(m: ModelConfig, meta: ModelMeta | undefined): Mod
 export async function syncModelsWithModelsDev(
   models: ModelConfig[],
   signal?: AbortSignal,
+  options?: { forceRefresh?: boolean },
 ): Promise<{ models: ModelConfig[]; updatedCount: number }> {
-  const metaMap = await fetchModelsDevMeta(signal);
+  const metaMap = await fetchModelsDevMeta(signal, options);
   let updatedCount = 0;
   const next = models.map((m) => {
     const enriched = applyModelMeta(m, metaMap.get(m.id));
